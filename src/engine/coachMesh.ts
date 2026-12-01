@@ -191,7 +191,7 @@ export function createCoachRig(
   const coachAppearance: BoxerAppearance = {
     skinColor,
     hairColor,
-    hairStyle: 'fade',
+    hairStyle: 'burst_fade',
     beardStyle,
     faceShape,
     trunksColor: pantsHex,

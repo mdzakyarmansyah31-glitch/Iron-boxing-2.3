@@ -42,6 +42,7 @@ import { createTunnelArena, TunnelArenaHandle } from './tunnelArena';
 import { createBoxerWaitingRoom, WaitingRoomHandle } from './waitingRoom';
 import { createStartNeonRoom, StartNeonRoomHandle } from './startRoom';
 import {
+  applyHairSpringValuesToRig,
   BoxerAnimState,
   BoxerRig,
   createBoxerRig,
@@ -283,6 +284,12 @@ interface ReplayFighterPose {
   rAnkZ: number;
   hairX: number;
   hairZ: number;
+  shortsLX: number;
+  shortsLZ: number;
+  shortsLF: number;
+  shortsRX: number;
+  shortsRZ: number;
+  shortsRF: number;
   hitFlash: number;
   shadowScale: number;
 }
@@ -336,6 +343,12 @@ function createEmptyReplayPose(): ReplayFighterPose {
     rAnkZ: 0,
     hairX: 0,
     hairZ: 0,
+    shortsLX: 0,
+    shortsLZ: 0,
+    shortsLF: 0,
+    shortsRX: 0,
+    shortsRZ: 0,
+    shortsRF: 0,
     hitFlash: 0,
     shadowScale: 1,
   };
@@ -2682,6 +2695,12 @@ export class BoxingSceneController {
     out.rAnkZ = r.rightAnkle.rotation.z;
     out.hairX = sim.anim.hairSpringX;
     out.hairZ = sim.anim.hairSpringZ;
+    out.shortsLX = r.leftShortsClothBone.rotation.x;
+    out.shortsLZ = r.leftShortsClothBone.rotation.z;
+    out.shortsLF = r.leftShortsClothBone.scale.x - 1;
+    out.shortsRX = r.rightShortsClothBone.rotation.x;
+    out.shortsRZ = r.rightShortsClothBone.rotation.z;
+    out.shortsRF = r.rightShortsClothBone.scale.x - 1;
     out.hitFlash = sim.anim.hitFlash;
     out.shadowScale = r.shadowMesh.scale.x;
   }
@@ -2749,19 +2768,20 @@ export class BoxingSceneController {
 
     const hx = THREE.MathUtils.lerp(a.hairX, b.hairX, alpha);
     const hz = THREE.MathUtils.lerp(a.hairZ, b.hairZ, alpha);
-    r.hairPivot.rotation.x = hx * 0.35;
-    r.hairPivot.rotation.z = hz * 0.35;
-    for (let i = 0; i < r.hairStrands.length; i++) {
-      const s = r.hairStrands[i];
-      s.pivot.rotation.x = s.baseRotX + hx * s.flexScale;
-      s.pivot.rotation.z = s.baseRotZ + hz * s.flexScale;
-    }
+    applyHairSpringValuesToRig(r, hx, hz, 0, 0, r.head.rotation.x);
 
     r.leftHip.rotation.set(
       THREE.MathUtils.lerp(a.lHipX, b.lHipX, alpha),
       0,
       THREE.MathUtils.lerp(a.lHipZ, b.lHipZ, alpha),
     );
+    const lFlare = THREE.MathUtils.lerp(a.shortsLF, b.shortsLF, alpha);
+    r.leftShortsClothBone.rotation.set(
+      THREE.MathUtils.lerp(a.shortsLX, b.shortsLX, alpha),
+      0,
+      THREE.MathUtils.lerp(a.shortsLZ, b.shortsLZ, alpha),
+    );
+    r.leftShortsClothBone.scale.set(1 + lFlare, 1, 1 + lFlare * 0.9);
     r.leftKnee.rotation.set(THREE.MathUtils.lerp(a.lKneeX, b.lKneeX, alpha), 0, 0);
     r.leftAnkle.rotation.set(
       THREE.MathUtils.lerp(a.lAnkX, b.lAnkX, alpha),
@@ -2773,6 +2793,13 @@ export class BoxingSceneController {
       0,
       THREE.MathUtils.lerp(a.rHipZ, b.rHipZ, alpha),
     );
+    const rFlare = THREE.MathUtils.lerp(a.shortsRF, b.shortsRF, alpha);
+    r.rightShortsClothBone.rotation.set(
+      THREE.MathUtils.lerp(a.shortsRX, b.shortsRX, alpha),
+      0,
+      THREE.MathUtils.lerp(a.shortsRZ, b.shortsRZ, alpha),
+    );
+    r.rightShortsClothBone.scale.set(1 + rFlare, 1, 1 + rFlare * 0.9);
     r.rightKnee.rotation.set(THREE.MathUtils.lerp(a.rKneeX, b.rKneeX, alpha), 0, 0);
     r.rightAnkle.rotation.set(
       THREE.MathUtils.lerp(a.rAnkX, b.rAnkX, alpha),
@@ -4968,8 +4995,9 @@ export class BoxingSceneController {
           this.playerSim.anim.waitingRoomMode = true;
 
           if (this.waitingConfirmActive) {
+            const confirmStep = this.isSoftwareGl ? Math.max(dt, 0.24) : dt;
             const prevProgress = this.waitingConfirmTimer / this.WAITING_CONFIRM_DURATION;
-            this.waitingConfirmTimer += dt;
+            this.waitingConfirmTimer += confirmStep;
             const progress = this.waitingConfirmTimer / this.WAITING_CONFIRM_DURATION;
             if (prevProgress < 0.44 && progress >= 0.44) {
               this.shakeIntensity = 0.045;

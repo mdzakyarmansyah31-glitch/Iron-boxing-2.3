@@ -209,7 +209,7 @@ export function createRefereeRig(
     gloveColor: '#1a1e28',
     gloveTrimColor: '#ffffff',
     bootColor: '#111318',
-    hairStyle: 'side_part',
+    hairStyle: 'two_block_comma',
     hairColor: '#25211f',
     beardStyle: 'stubble',
     faceShape: 'classic_sculpted',

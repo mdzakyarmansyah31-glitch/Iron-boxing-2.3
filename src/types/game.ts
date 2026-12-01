@@ -27,27 +27,14 @@ export interface ArenaInfo {
 }
 
 export type HairStyle =
-  | 'buzz'
-  | 'bald'
-  | 'fade'
-  | 'slick'
-  | 'mohawk'
-  | 'high_top'
-  | 'dreadlocks'
-  | 'cornrows'
-  | 'afro'
-  | 'pompadour'
-  | 'curly_top'
-  | 'spiky'
-  | 'side_part'
-  | 'undercut'
-  | 'mullet'
-  | 'man_bun'
-  | 'long_wavy'
-  | 'faux_hawk'
-  | 'flattop'
-  | 'shaggy'
-  | 'wolf_cut';
+  | 'buzz_fade'
+  | 'burst_fade'
+  | 'two_block_mullet'
+  | 'two_block_comma'
+  | 'wolf_cut'
+  | 'curly_two_block'
+  | 'spiky_crop'
+  | 'bald';
 
 export type BeardStyle = 'none' | 'stubble' | 'goatee' | 'full';
 

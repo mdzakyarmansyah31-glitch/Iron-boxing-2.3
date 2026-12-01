@@ -687,12 +687,12 @@ export function createBoxerWaitingRoom(
   soffitStrip.position.set(0.5, 3.92, -3.32);
   group.add(soffitStrip);
 
-  // Subtle backstage warm/crimson fill point light
-  const backGlowLight = new THREE.PointLight(0xf43f5e, 4.5, 8, 1.6);
-  backGlowLight.position.set(0.3, 2.5, -1.6);
+  // Subtle backstage warm/rose fill point light kept well behind the fighter so hair never catches crimson hotspots
+  const backGlowLight = new THREE.PointLight(0xfda4af, 1.85, 7.5, 1.8);
+  backGlowLight.position.set(0.1, 2.5, -3.05);
   group.add(backGlowLight);
 
-  const heroRimPoint = new THREE.PointLight(0x60a5fa, 3.8, 7, 1.6);
+  const heroRimPoint = new THREE.PointLight(0x60a5fa, 3.2, 7, 1.6);
   heroRimPoint.position.set(2.2, 2.3, -0.8);
   group.add(heroRimPoint);
 
@@ -702,7 +702,7 @@ export function createBoxerWaitingRoom(
     heavyBagPivot.rotation.x = Math.cos(time * 0.62) * 0.018;
     // Subtle pulse on LED backdrop glow
     screenMat.emissiveIntensity = 0.62 + Math.sin(time * 1.4) * 0.05;
-    backGlowLight.intensity = 4.2 + Math.sin(time * 1.4) * 0.45;
+    backGlowLight.intensity = 1.75 + Math.sin(time * 1.4) * 0.25;
   };
 
   const dispose = () => {

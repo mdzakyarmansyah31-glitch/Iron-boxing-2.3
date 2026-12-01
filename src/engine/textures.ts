@@ -936,6 +936,7 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
 export interface AnatomicalTextureSet {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
+  alphaMap?: THREE.CanvasTexture;
 }
 
 /**
@@ -1122,7 +1123,8 @@ export function createLimbSkinTextures(
   bump.height = size;
   const bCtx = bump.getContext('2d')!;
 
-  const highlightTone = shiftHex(baseSkinHex, 0.075);
+  const highlightTone = shiftHex(baseSkinHex, 0.085);
+  const shadowTone = shiftHex(baseSkinHex, -0.075);
   const warmTone = mixHex(baseSkinHex, '#b8503c', 0.14);
 
   ctx.fillStyle = baseSkinHex;
@@ -1131,30 +1133,39 @@ export function createLimbSkinTextures(
   bCtx.fillStyle = '#808080';
   bCtx.fillRect(0, 0, size, size);
 
-  // Subtle organic skin undertone variation (soft vascular warmth + smooth highlight clouds)
-  for (let i = 0; i < 14; i++) {
+  // Subtle organic skin undertone variation (soft vascular warmth + smooth muscular highlight clouds)
+  for (let i = 0; i < 16; i++) {
     const px = ((i * 59) % (size - 40)) + 20;
     const py = ((i * 83) % (size - 40)) + 20;
-    const r = 28 + (i % 3) * 12;
+    const r = 28 + (i % 3) * 14;
     const g = ctx.createRadialGradient(px, py, 2, px, py, r);
-    g.addColorStop(0, i % 2 === 0 ? warmTone : highlightTone);
+    g.addColorStop(0, i % 3 === 0 ? warmTone : i % 3 === 1 ? highlightTone : shadowTone);
     g.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = g;
-    ctx.globalAlpha = 0.12;
+    ctx.globalAlpha = 0.13;
     ctx.beginPath();
     ctx.arc(px, py, r, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 
+  // Soft anatomical highlight ridge & joint warmth (seamless across u=0..1, no drawn lines)
+  const frontHighlight = ctx.createRadialGradient(size * 0.5, size * 0.45, 8, size * 0.5, size * 0.45, size * 0.34);
+  frontHighlight.addColorStop(0, highlightTone);
+  frontHighlight.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = frontHighlight;
+  ctx.globalAlpha = 0.14;
+  ctx.fillRect(0, 0, size, size);
+  ctx.globalAlpha = 1;
+
   // Organic skin micro-pores
-  for (let i = 0; i < 2000; i++) {
+  for (let i = 0; i < 2200; i++) {
     const x = Math.random() * size;
     const y = Math.random() * size;
     ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.026)' : 'rgba(0,0,0,0.028)';
     ctx.fillRect(x, y, 1.3, 1.3);
     if (i % 2 === 0) {
-      bCtx.fillStyle = i % 4 === 0 ? '#878787' : '#797979';
+      bCtx.fillStyle = i % 4 === 0 ? '#898989' : '#777777';
       bCtx.fillRect(x, y, 1.3, 1.3);
     }
   }
@@ -1193,10 +1204,10 @@ export function createFaceTextures(
   bump.height = size;
   const bCtx = bump.getContext('2d')!;
 
-  const shadowTone = shiftHex(baseSkinHex, -0.2);
-  const deepTone = shiftHex(baseSkinHex, -0.34);
-  const warmFlush = mixHex(baseSkinHex, '#b54e3c', 0.18);
-  const highlightTone = shiftHex(baseSkinHex, 0.11);
+  const shadowTone = shiftHex(baseSkinHex, -0.15);
+  const deepTone = shiftHex(baseSkinHex, -0.26);
+  const warmFlush = mixHex(baseSkinHex, '#b54e3c', 0.16);
+  const highlightTone = shiftHex(baseSkinHex, 0.12);
 
   const eyeSpreadNorm = config.eyeSpreadNorm ?? 0.34;
   const browArch = config.browArch ?? 0.3;
@@ -1225,126 +1236,106 @@ export function createFaceTextures(
 
   const cx = size * 0.5;
 
-  // Forehead highlight & subtle warm skin undertone variation (v ~ 0.64..0.78 -> y = 0.22..0.36)
-  const fhGrad = ctx.createRadialGradient(cx, size * 0.28, 6, cx, size * 0.28, 56);
+  // Forehead highlight & smooth natural skin radiance (v ~ 0.64..0.78 -> y = 0.22..0.36)
+  const fhGrad = ctx.createRadialGradient(cx, size * 0.28, 6, cx, size * 0.28, 58);
   fhGrad.addColorStop(0, highlightTone);
   fhGrad.addColorStop(1, baseSkinHex);
   ctx.fillStyle = fhGrad;
-  ctx.globalAlpha = 0.5;
+  ctx.globalAlpha = 0.48;
   ctx.fillRect(cx - 64, size * 0.16, 128, 84);
 
-  // Subtle nasal bridge & glabella capillary warmth
-  const noseWarm = ctx.createRadialGradient(cx, size * 0.62, 2, cx, size * 0.62, 18);
+  // Subtle nasal bridge & malar capillary warmth
+  const noseWarm = ctx.createRadialGradient(cx, size * 0.61, 2, cx, size * 0.61, 17);
   noseWarm.addColorStop(0, warmFlush);
   noseWarm.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = noseWarm;
-  ctx.globalAlpha = 0.32;
+  ctx.globalAlpha = 0.24;
   ctx.beginPath();
-  ctx.arc(cx, size * 0.62, 18, 0, Math.PI * 2);
+  ctx.arc(cx, size * 0.61, 17, 0, Math.PI * 2);
   ctx.fill();
 
-  // Subtle forehead micro-texture lines
-  ctx.strokeStyle = shadowTone;
-  ctx.lineWidth = 1.2;
-  ctx.globalAlpha = 0.18;
-  for (let row = 0; row < 2; row++) {
-    const fy = size * (0.28 + row * 0.028);
-    ctx.beginPath();
-    ctx.moveTo(cx - 24, fy);
-    ctx.quadraticCurveTo(cx, fy - 1.5, cx + 24, fy);
-    ctx.stroke();
-  }
-
-  // Orbital eye socket shading, under-eye tear trough & sculpted feathered eyebrows
+  // Subtle natural orbital shading & feathered groomed eyebrows (clean realistic look matching portrait photos)
   for (const side of [-1, 1]) {
     const ex = cx + side * eyeCenterPx;
-    const orbGrad = ctx.createRadialGradient(ex, eyeY, 3, ex, eyeY, 21);
-    orbGrad.addColorStop(0, deepTone);
-    orbGrad.addColorStop(0.58, shadowTone);
+    const orbGrad = ctx.createRadialGradient(ex, eyeY - 1.5, 3, ex, eyeY, 19);
+    orbGrad.addColorStop(0, shadowTone);
+    orbGrad.addColorStop(0.65, shadowTone);
     orbGrad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = orbGrad;
-    ctx.globalAlpha = 0.64;
+    ctx.globalAlpha = 0.30;
     ctx.beginPath();
-    ctx.ellipse(ex, eyeY, 17.5, 12, 0, 0, Math.PI * 2);
+    ctx.ellipse(ex, eyeY, 16.5, 10.5, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Glabella / angry focused frown crease between brows
+    // Gentle glabella contour between brows (subtle, not harsh)
     ctx.strokeStyle = shadowTone;
-    ctx.lineWidth = 1.6;
-    ctx.globalAlpha = 0.36;
+    ctx.lineWidth = 1.25;
+    ctx.globalAlpha = 0.14;
     ctx.beginPath();
-    ctx.moveTo(cx + side * 4.5, browY - 3);
-    ctx.lineTo(cx + side * 3.5, browY + 7);
+    ctx.moveTo(cx + side * 4.5, browY - 2);
+    ctx.lineTo(cx + side * 3.8, browY + 5);
     ctx.stroke();
 
-    // Subtle tear-trough / lower orbital shadow
-    ctx.strokeStyle = shadowTone;
-    ctx.lineWidth = 2.1;
-    ctx.globalAlpha = 0.3;
-    ctx.beginPath();
-    ctx.moveTo(ex - side * 12, eyeY + 6);
-    ctx.quadraticCurveTo(ex, eyeY + 12, ex + side * 13, eyeY + 7);
-    ctx.stroke();
-
-    // Soft sculpted brow base + feathered eyebrow hair strokes aligned with supraorbital ridge
-    const browColor = mixHex(hairHex, '#181412', 0.32);
+    // Soft sculpted brow undertone + 36 fine feathered eyebrow hair strokes
+    const browColor = mixHex(hairHex, '#181412', 0.3);
     ctx.strokeStyle = browColor;
     ctx.lineCap = 'round';
-    ctx.lineWidth = 3.2 * browThick;
-    ctx.globalAlpha = 0.56;
+    ctx.lineWidth = 2.75 * browThick;
+    ctx.globalAlpha = 0.48;
     ctx.beginPath();
-    ctx.moveTo(cx + side * (eyeCenterPx - 13), browY + 0.6);
+    ctx.moveTo(cx + side * (eyeCenterPx - 12.5), browY + 0.5);
     ctx.quadraticCurveTo(
-      cx + side * (eyeCenterPx + 1),
-      browY - (2.8 + browArch * 2.1),
-      cx + side * (eyeCenterPx + 15),
-      browY + 1.1,
+      cx + side * (eyeCenterPx + 0.5),
+      browY - (2.4 + browArch * 1.9),
+      cx + side * (eyeCenterPx + 14.5),
+      browY + 0.9,
     );
     ctx.stroke();
 
-    ctx.lineCap = 'butt';
-    ctx.lineWidth = 1.45 * browThick;
-    ctx.globalAlpha = 0.88;
-    const hairCount = 26;
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 1.12 * browThick;
+    ctx.globalAlpha = 0.9;
+    const hairCount = 36;
     for (let h = 0; h < hairCount; h++) {
       const t = h / (hairCount - 1);
-      const hx = cx + side * (eyeCenterPx - 14 + t * 29);
-      const arch = Math.sin(t * Math.PI) * (2.6 + browArch * 2.2) - t * 1.4;
+      const hx = cx + side * (eyeCenterPx - 13.5 + t * 28.5);
+      const arch = Math.sin(t * Math.PI) * (2.3 + browArch * 2.0) - t * 1.1;
       const hy = browY - arch;
+      const strokeHalfH = (2.25 - t * 0.75) * browThick;
       ctx.beginPath();
-      ctx.moveTo(hx, hy + 2.4 * browThick);
-      ctx.lineTo(hx + side * (2.1 + t * 1.2), hy - 2.4 * browThick);
+      ctx.moveTo(hx, hy + strokeHalfH);
+      ctx.lineTo(hx + side * (1.8 + t * 1.3), hy - strokeHalfH);
       ctx.stroke();
 
-      bCtx.strokeStyle = '#b4b4b4';
-      bCtx.lineWidth = 1.5;
+      bCtx.strokeStyle = '#aeaeae';
+      bCtx.lineWidth = 1.2;
       bCtx.beginPath();
-      bCtx.moveTo(hx, hy + 2.2);
-      bCtx.lineTo(hx + side * 2.2, hy - 2.2);
+      bCtx.moveTo(hx, hy + strokeHalfH);
+      bCtx.lineTo(hx + side * 2.0, hy - strokeHalfH);
       bCtx.stroke();
     }
   }
 
-  // Cheekbone vascular warmth, malar highlight & sub-malar buccal hollow contour
+  // Cheekbone vascular warmth, malar highlight & crisp jawline taper shading
   for (const side of [-1, 1]) {
     const malarX = cx + side * 34;
     const chGrad = ctx.createRadialGradient(malarX, size * 0.58, 3, malarX, size * 0.58, 25);
     chGrad.addColorStop(0, warmFlush);
     chGrad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = chGrad;
-    ctx.globalAlpha = 0.42;
+    ctx.globalAlpha = 0.34;
     ctx.beginPath();
     ctx.ellipse(malarX, size * 0.59, 25, 16, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Cheekbone top specular edge
     ctx.fillStyle = highlightTone;
-    ctx.globalAlpha = 0.28;
+    ctx.globalAlpha = 0.32;
     ctx.beginPath();
-    ctx.ellipse(malarX, size * 0.565, 16, 7, side * -0.25, 0, Math.PI * 2);
+    ctx.ellipse(malarX, size * 0.562, 16, 6.5, side * -0.25, 0, Math.PI * 2);
     ctx.fill();
 
-    // Sub-cheek hollow & temple contour (sculpts real cheekbone/jaw contrast)
+    // Sub-cheek hollow & temple contour
     const hollowGrad = ctx.createRadialGradient(
       cx + side * 43,
       size * 0.71,
@@ -1356,49 +1347,49 @@ export function createFaceTextures(
     hollowGrad.addColorStop(0, shadowTone);
     hollowGrad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = hollowGrad;
-    ctx.globalAlpha = 0.4;
+    ctx.globalAlpha = 0.28;
     ctx.beginPath();
     ctx.ellipse(cx + side * 43, size * 0.71, 22, 13, side * -0.45, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Nasal bridge highlight, lateral sidewall shadow, alar crease & recessed underside shadow
+  // Sculpted nasal bridge highlight, clean sidewall gradient & soft alar contour
   ctx.fillStyle = highlightTone;
-  ctx.globalAlpha = 0.38;
+  ctx.globalAlpha = 0.44;
   ctx.beginPath();
-  ctx.ellipse(cx, size * 0.555, 3.6, 23, 0, 0, Math.PI * 2);
+  ctx.ellipse(cx, size * 0.555, 3.3, 22.5, 0, 0, Math.PI * 2);
   ctx.fill();
 
   for (const side of [-1, 1]) {
     // Lateral nose sidewall shadow
-    const nwGrad = ctx.createLinearGradient(cx + side * 3, 0, cx + side * 14, 0);
+    const nwGrad = ctx.createLinearGradient(cx + side * 3, 0, cx + side * 13, 0);
     nwGrad.addColorStop(0, 'rgba(0,0,0,0)');
     nwGrad.addColorStop(0.55, shadowTone);
     nwGrad.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = nwGrad;
-    ctx.globalAlpha = 0.26;
-    ctx.fillRect(cx + (side > 0 ? 3 : -14), size * 0.46, 11, size * 0.19);
+    ctx.globalAlpha = 0.22;
+    ctx.fillRect(cx + (side > 0 ? 3 : -13), size * 0.46, 10, size * 0.19);
 
     // Alar nostril crease
     ctx.strokeStyle = shadowTone;
-    ctx.lineWidth = 1.8;
-    ctx.globalAlpha = 0.42;
+    ctx.lineWidth = 1.5;
+    ctx.globalAlpha = 0.32;
     ctx.beginPath();
-    ctx.arc(cx + side * noseWingPx, noseBaseY - 4, 4.6, side > 0 ? -0.4 : Math.PI - 1.2, side > 0 ? 1.2 : Math.PI + 0.4);
+    ctx.arc(cx + side * noseWingPx, noseBaseY - 4, 4.4, side > 0 ? -0.4 : Math.PI - 1.2, side > 0 ? 1.2 : Math.PI + 0.4);
     ctx.stroke();
 
-    // Soft recessed underside nostril shadow (subtle, since real 3D geometry holds the nostrils)
+    // Subtle recessed underside nostril shadow
     ctx.fillStyle = deepTone;
-    ctx.globalAlpha = 0.48;
+    ctx.globalAlpha = 0.32;
     ctx.beginPath();
-    ctx.ellipse(cx + side * (noseWingPx * 0.65), noseBaseY + 1.5, 3.2, 1.8, side * 0.2, 0, Math.PI * 2);
+    ctx.ellipse(cx + side * (noseWingPx * 0.65), noseBaseY + 1.5, 2.8, 1.55, side * 0.2, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Nasolabial folds & Philtrum columns
+  // Soft Nasolabial contour & Philtrum columns
   ctx.strokeStyle = shadowTone;
-  ctx.lineWidth = 1.8;
-  ctx.globalAlpha = 0.24;
+  ctx.lineWidth = 1.4;
+  ctx.globalAlpha = 0.14;
   for (const side of [-1, 1]) {
     ctx.beginPath();
     ctx.moveTo(cx + side * (noseWingPx + 3), noseBaseY - 2);
@@ -1406,30 +1397,29 @@ export function createFaceTextures(
     ctx.stroke();
   }
   ctx.strokeStyle = highlightTone;
-  ctx.lineWidth = 1.4;
-  ctx.globalAlpha = 0.34;
+  ctx.lineWidth = 1.35;
+  ctx.globalAlpha = 0.38;
   ctx.beginPath();
-  ctx.moveTo(cx - 2.6, noseBaseY + 4);
-  ctx.lineTo(cx - 2.2, mouthY - 8);
-  ctx.moveTo(cx + 2.6, noseBaseY + 4);
-  ctx.lineTo(cx + 2.2, mouthY - 8);
+  ctx.moveTo(cx - 2.5, noseBaseY + 4);
+  ctx.lineTo(cx - 2.1, mouthY - 8);
+  ctx.moveTo(cx + 2.5, noseBaseY + 4);
+  ctx.lineTo(cx + 2.1, mouthY - 8);
   ctx.stroke();
 
-  // Realistic Male Natural Lips (no harsh painted outline; skin-harmonized upper/lower cushion)
-  const lipUpperHex = mixHex(shiftHex(baseSkinHex, -0.15), '#7a403a', 0.24);
-  const lipLowerHex = mixHex(shiftHex(baseSkinHex, -0.07), '#9e5a50', 0.26);
-  const upperLipH = 4.6 * lipFull;
-  const lowerLipH = 5.4 * lipFull;
+  // Realistic Photo-Matched Natural Lips (clean Cupid's bow & hydrated cushion, no dark cartoon line)
+  const lipUpperHex = mixHex(shiftHex(baseSkinHex, -0.11), '#8c4743', 0.30);
+  const lipLowerHex = mixHex(shiftHex(baseSkinHex, -0.04), '#a85e58', 0.32);
+  const upperLipH = 4.4 * lipFull;
+  const lowerLipH = 5.2 * lipFull;
 
-  // Soft outer lip feathering so edges blend smoothly into surrounding skin
   ctx.save();
-  ctx.globalAlpha = 0.68;
+  ctx.globalAlpha = 0.72;
   ctx.fillStyle = lipUpperHex;
   ctx.beginPath();
   ctx.moveTo(cx - mouthHalfPx, mouthY);
-  ctx.quadraticCurveTo(cx - mouthHalfPx * 0.42, mouthY - upperLipH * 1.15, cx, mouthY - upperLipH * 0.68);
+  ctx.quadraticCurveTo(cx - mouthHalfPx * 0.42, mouthY - upperLipH * 1.15, cx, mouthY - upperLipH * 0.66);
   ctx.quadraticCurveTo(cx + mouthHalfPx * 0.42, mouthY - upperLipH * 1.15, cx + mouthHalfPx, mouthY);
-  ctx.quadraticCurveTo(cx, mouthY + 1.4, cx - mouthHalfPx, mouthY);
+  ctx.quadraticCurveTo(cx, mouthY + 1.2, cx - mouthHalfPx, mouthY);
   ctx.fill();
 
   const lowerGrad = ctx.createRadialGradient(
@@ -1441,44 +1431,44 @@ export function createFaceTextures(
     mouthHalfPx * 0.9,
   );
   lowerGrad.addColorStop(0, lipLowerHex);
-  lowerGrad.addColorStop(0.7, lipLowerHex);
+  lowerGrad.addColorStop(0.72, lipLowerHex);
   lowerGrad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = lowerGrad;
-  ctx.globalAlpha = 0.65;
+  ctx.globalAlpha = 0.68;
   ctx.beginPath();
-  ctx.ellipse(cx, mouthY + 1.0, mouthHalfPx * 0.88, lowerLipH, 0, 0, Math.PI);
+  ctx.ellipse(cx, mouthY + 0.9, mouthHalfPx * 0.88, lowerLipH, 0, 0, Math.PI);
   ctx.fill();
 
-  // Subtle lower-lip specular cushion + mentolabial chin crease below
+  // Subtle lower-lip cushion highlight
   ctx.fillStyle = highlightTone;
-  ctx.globalAlpha = 0.24;
+  ctx.globalAlpha = 0.28;
   ctx.beginPath();
-  ctx.ellipse(cx, mouthY + lowerLipH * 0.45, mouthHalfPx * 0.42, 1.7, 0, 0, Math.PI * 2);
+  ctx.ellipse(cx, mouthY + lowerLipH * 0.42, mouthHalfPx * 0.44, 1.6, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Lip parting line & mouth corner commissure shadows
+  // Crisp natural lip parting crease & soft commissures
   ctx.strokeStyle = deepTone;
-  ctx.lineWidth = 1.9;
-  ctx.globalAlpha = 0.82;
+  ctx.lineWidth = 1.35;
+  ctx.globalAlpha = 0.56;
   ctx.beginPath();
   ctx.moveTo(cx - mouthHalfPx, mouthY + 0.3);
-  ctx.quadraticCurveTo(cx - mouthHalfPx * 0.35, mouthY - 0.5, cx, mouthY + 0.5);
+  ctx.quadraticCurveTo(cx - mouthHalfPx * 0.35, mouthY - 0.5, cx, mouthY + 0.45);
   ctx.quadraticCurveTo(cx + mouthHalfPx * 0.35, mouthY - 0.5, cx + mouthHalfPx, mouthY + 0.3);
   ctx.stroke();
 
   ctx.fillStyle = deepTone;
-  ctx.globalAlpha = 0.42;
+  ctx.globalAlpha = 0.26;
   for (const side of [-1, 1]) {
     ctx.beginPath();
-    ctx.ellipse(cx + side * (mouthHalfPx + 0.8), mouthY + 0.6, 2.5, 1.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + side * (mouthHalfPx + 0.7), mouthY + 0.5, 2.2, 1.25, 0, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Mentolabial fold shadow between lower lip and chin
+  // Soft mentolabial fold shadow between lower lip and chin
   ctx.fillStyle = shadowTone;
-  ctx.globalAlpha = 0.34;
+  ctx.globalAlpha = 0.22;
   ctx.beginPath();
-  ctx.ellipse(cx, mouthY + lowerLipH + 8, mouthHalfPx * 0.72, 3.6, 0, 0, Math.PI * 2);
+  ctx.ellipse(cx, mouthY + lowerLipH + 8, mouthHalfPx * 0.7, 3.2, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
@@ -1663,7 +1653,7 @@ export function createHairTextures(
   hairHex: string,
   maxAnisotropy: number,
 ): AnatomicalTextureSet {
-  const size = 256;
+  const size = 512;
   const albedo = document.createElement('canvas');
   albedo.width = size;
   albedo.height = size;
@@ -1674,49 +1664,104 @@ export function createHairTextures(
   bump.height = size;
   const bCtx = bump.getContext('2d')!;
 
-  const darkStrand = shiftHex(hairHex, -0.14);
-  const sheenStrand = shiftHex(hairHex, 0.16);
-  const fineAccent = shiftHex(hairHex, 0.24);
+  const alpha = document.createElement('canvas');
+  alpha.width = size;
+  alpha.height = size;
+  const aCtx = alpha.getContext('2d')!;
+
+  const baseHsl = { h: 0, s: 0, l: 0 };
+  new THREE.Color(hairHex).getHSL(baseHsl);
+  const darkHairFactor = THREE.MathUtils.clamp(baseHsl.l / 0.28, 0.35, 1.0);
+  const rootTone = shiftHex(hairHex, -0.14 * darkHairFactor);
+  const darkStrand = shiftHex(hairHex, -0.09 * darkHairFactor);
+  const sheenStrand = shiftHex(hairHex, 0.08 * darkHairFactor);
+  const fineAccent = shiftHex(hairHex, 0.14 * darkHairFactor);
 
   ctx.fillStyle = hairHex;
   ctx.fillRect(0, 0, size, size);
 
-  bCtx.fillStyle = '#787878';
+  bCtx.fillStyle = '#747474';
   bCtx.fillRect(0, 0, size, size);
 
-  // Subtle vertical root-to-tip sheen gradient so stylized hair clumps hold volume
+  // Subtle root-to-tip sheen gradient so individual locks catch studio specular cleanly without washing out black hair
   const sheenBand = ctx.createLinearGradient(0, 0, 0, size);
-  sheenBand.addColorStop(0, darkStrand);
-  sheenBand.addColorStop(0.42, hairHex);
-  sheenBand.addColorStop(0.66, sheenStrand);
-  sheenBand.addColorStop(1, darkStrand);
+  sheenBand.addColorStop(0, rootTone);
+  sheenBand.addColorStop(0.26, hairHex);
+  sheenBand.addColorStop(0.54, sheenStrand);
+  sheenBand.addColorStop(0.84, hairHex);
+  sheenBand.addColorStop(1, fineAccent);
   ctx.fillStyle = sheenBand;
-  ctx.globalAlpha = 0.32;
+  ctx.globalAlpha = 0.24;
   ctx.fillRect(0, 0, size, size);
   ctx.globalAlpha = 1;
 
-  for (let i = 0; i < 620; i++) {
-    const x = Math.random() * size;
-    const isHighlight = i % 4 === 0;
-    const isFineRim = i % 11 === 0;
+  // High-density ultra-fine individual hair fibers (2600 micro-hairs for albedo + anisotropic bump relief)
+  for (let i = 0; i < 2600; i++) {
+    const x = (i / 2600) * size + Math.sin(i * 19.7) * 3.8;
+    const isFineRim = i % 13 === 0;
+    const isHighlight = i % 3 === 0;
     ctx.strokeStyle = isFineRim ? fineAccent : isHighlight ? sheenStrand : darkStrand;
-    ctx.globalAlpha = isFineRim ? 0.36 : isHighlight ? 0.42 : 0.56;
-    ctx.lineWidth = isFineRim ? 0.9 : 1.0 + Math.random() * 1.55;
-    const bend = (Math.random() - 0.5) * 14;
-    const endX = x + (Math.random() - 0.5) * 10;
+    ctx.globalAlpha = isFineRim ? 0.34 : isHighlight ? 0.32 : 0.56;
+    ctx.lineWidth = isFineRim ? 0.55 : 0.65 + (i % 4) * 0.22;
+    const bend = Math.sin(i * 2.3) * 10;
+    const endX = x + Math.cos(i * 3.1) * 7;
     ctx.beginPath();
     ctx.moveTo(x, 0);
-    ctx.quadraticCurveTo(x + bend, size * 0.5, endX, size);
+    ctx.quadraticCurveTo(x + bend, size * 0.52, endX, size);
     ctx.stroke();
 
-    bCtx.strokeStyle = i % 2 === 0 ? '#c8c8c8' : '#3a3a3a';
-    bCtx.lineWidth = 1.65;
+    bCtx.strokeStyle = i % 2 === 0 ? '#dadada' : '#282828';
+    bCtx.lineWidth = 1.0;
     bCtx.beginPath();
     bCtx.moveTo(x, 0);
-    bCtx.quadraticCurveTo(x + bend, size * 0.5, endX, size);
+    bCtx.quadraticCurveTo(x + bend, size * 0.52, endX, size);
     bCtx.stroke();
   }
   ctx.globalAlpha = 1;
+
+  // Clean multi-wisp strand cutout alphaMap (v=1 top/root y=0 -> v=0 bottom/tip y=size)
+  // Using 18 cleanly spaced tapered wisps prevents subpixel mipmap stippling on narrow ribbons
+  aCtx.fillStyle = '#000000';
+  aCtx.fillRect(0, 0, size, size);
+
+  const rootGrad = aCtx.createLinearGradient(0, 0, 0, size * 0.14);
+  rootGrad.addColorStop(0, '#ffffff');
+  rootGrad.addColorStop(0.6, '#e2e2e2');
+  rootGrad.addColorStop(1, '#000000');
+  aCtx.fillStyle = rootGrad;
+  aCtx.fillRect(size * 0.06, 0, size * 0.88, size * 0.14);
+
+  const filamentCount = 18;
+  for (let f = 0; f < filamentCount; f++) {
+    const frac = (f + 0.5) / filamentCount;
+    const edgeFactor = 1 - Math.abs(frac - 0.5) * 2;
+    const startX = THREE.MathUtils.lerp(size * 0.08, size * 0.92, frac);
+    const tipY = size * (0.62 + edgeFactor * 0.31 + (Math.sin(f * 3.7) * 0.5 + 0.5) * 0.05);
+    const endX = startX + (frac - 0.5) * size * 0.04 + Math.sin(f * 2.1) * 5;
+    const baseW = 12.0 + edgeFactor * 6.0;
+    const tipHalfW = 2.4 + edgeFactor * 1.2;
+
+    aCtx.fillStyle = '#ffffff';
+    aCtx.beginPath();
+    aCtx.moveTo(startX - baseW * 0.5, 0);
+    aCtx.lineTo(startX + baseW * 0.5, 0);
+    aCtx.quadraticCurveTo(
+      startX + baseW * 0.28 + Math.sin(f * 1.9) * 4,
+      tipY * 0.54,
+      endX + tipHalfW,
+      tipY,
+    );
+    aCtx.lineTo(endX, Math.min(size - 1, tipY + 12));
+    aCtx.lineTo(endX - tipHalfW, tipY);
+    aCtx.quadraticCurveTo(
+      startX - baseW * 0.28 + Math.sin(f * 1.9) * 4,
+      tipY * 0.54,
+      startX - baseW * 0.5,
+      0,
+    );
+    aCtx.closePath();
+    aCtx.fill();
+  }
 
   const map = new THREE.CanvasTexture(albedo);
   map.colorSpace = THREE.SRGBColorSpace;
@@ -1727,7 +1772,11 @@ export function createHairTextures(
   bumpMap.anisotropy = maxAnisotropy;
   bumpMap.needsUpdate = true;
 
-  return { map, bumpMap };
+  const alphaMap = new THREE.CanvasTexture(alpha);
+  alphaMap.anisotropy = maxAnisotropy;
+  alphaMap.needsUpdate = true;
+
+  return { map, bumpMap, alphaMap };
 }
 
 export interface ShortsTextureOptions {
@@ -2014,9 +2063,12 @@ export function createUnifiedShortsTextures(
   }
 
   // Elastic gathered waistband (v = 0.84..1.0 -> y = 0..waistH)
-  const wbHex = options.waistbandColor ?? foldDark;
-  const wbDark = shiftHex(wbHex, -0.15);
-  const wbLight = shiftHex(wbHex, 0.12);
+  const baseLuma = new THREE.Color(trunksHex).getHSL({ h: 0, s: 0, l: 0 }).l;
+  const defaultWb =
+    baseLuma < 0.32 ? mixHex(shiftHex(trunksHex, 0.08), '#e2e8f0', 0.12) : shiftHex(trunksHex, -0.09);
+  const wbHex = options.waistbandColor ?? defaultWb;
+  const wbDark = shiftHex(wbHex, -0.09);
+  const wbLight = shiftHex(wbHex, 0.11);
   ctx.fillStyle = wbHex;
   ctx.fillRect(0, 0, size, waistH);
 
@@ -2030,7 +2082,7 @@ export function createUnifiedShortsTextures(
     pGrad.addColorStop(0.5, wbLight);
     pGrad.addColorStop(1, wbDark);
     ctx.fillStyle = pGrad;
-    ctx.globalAlpha = 0.45;
+    ctx.globalAlpha = 0.42;
     ctx.fillRect(px, 2, pleatW, waistH - 4);
 
     const pbGrad = bCtx.createLinearGradient(px, 0, px + pleatW, 0);
@@ -2042,7 +2094,14 @@ export function createUnifiedShortsTextures(
   }
   ctx.globalAlpha = 1;
 
-  // Center front waistband patch (e.g. Joe Yabuki classic flat label patch)
+  // Crisp subtle trim piping stripe along upper & lower elastic waistband channels
+  ctx.fillStyle = trimHex;
+  ctx.globalAlpha = 0.55;
+  ctx.fillRect(0, 7, size, 3.5);
+  ctx.fillRect(0, waistH - 11, size, 3.5);
+  ctx.globalAlpha = 1;
+
+  // Center front waistband patch (e.g. Joe Yabuki classic flat label patch) or subtle stitched tie grommets
   if (options.waistbandPatch) {
     const patchW = size * 0.12;
     const patchX = size * 0.5 - patchW * 0.5;
@@ -2053,6 +2112,15 @@ export function createUnifiedShortsTextures(
     ctx.strokeRect(patchX, 8, patchW, waistH - 16);
     bCtx.fillStyle = '#b0b0b0';
     bCtx.fillRect(patchX, 8, patchW, waistH - 16);
+  } else {
+    // Clean woven center label tab & subtle tucked drawstring eyelets (never protrudes as solid spikes)
+    const tabW = size * 0.095;
+    const tabX = size * 0.5 - tabW * 0.5;
+    ctx.fillStyle = wbLight;
+    ctx.fillRect(tabX, waistH * 0.24, tabW, waistH * 0.52);
+    ctx.strokeStyle = trimHex;
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(tabX, waistH * 0.24, tabW, waistH * 0.52);
   }
 
   // Waistband horizontal top/bottom stitched seams
@@ -2213,8 +2281,10 @@ export function createBootTextures(
   bump.height = size;
   const bCtx = bump.getContext('2d')!;
 
-  const seamDark = shiftHex(bootHex, -0.14);
-  const highlightPanel = shiftHex(bootHex, 0.06);
+  const bootLuma = new THREE.Color(bootHex).getHSL({ h: 0, s: 0, l: 0 }).l;
+  const seamDark = shiftHex(bootHex, bootLuma < 0.2 ? -0.06 : -0.15);
+  const highlightPanel = shiftHex(bootHex, 0.1);
+  const meshBase = shiftHex(bootHex, -0.05);
 
   ctx.fillStyle = bootHex;
   ctx.fillRect(0, 0, size, size);
@@ -2222,43 +2292,63 @@ export function createBootTextures(
   bCtx.fillStyle = '#808080';
   bCtx.fillRect(0, 0, size, size);
 
-  // Subtle suede / synthetic leather micro-grain
-  for (let i = 0; i < 2000; i++) {
+  // Breathable perforated boxing shoe mesh weave across side & vamp quarters
+  ctx.fillStyle = meshBase;
+  ctx.fillRect(size * 0.12, size * 0.14, size * 0.76, size * 0.72);
+  for (let y = size * 0.14; y < size * 0.86; y += 6) {
+    for (let x = size * 0.12; x < size * 0.88; x += 6) {
+      const offset = ((Math.round(y / 6) % 2) * 3);
+      ctx.fillStyle = 'rgba(0,0,0,0.22)';
+      ctx.fillRect(x + offset, y, 2.2, 2.2);
+      bCtx.fillStyle = '#5a5a5a';
+      bCtx.fillRect(x + offset, y, 2.2, 2.2);
+    }
+  }
+
+  // Full-grain leather & suede micro-pebble across mudguard & heel counter
+  for (let i = 0; i < 1800; i++) {
     const x = (i * 73) % size;
     const y = (i * 139) % size;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.036)' : 'rgba(0,0,0,0.05)';
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.045)';
     ctx.fillRect(x, y, 1.8, 1.8);
     bCtx.fillStyle = i % 2 === 0 ? '#989898' : '#686868';
     bCtx.fillRect(x, y, 1.8, 1.8);
   }
 
-  // Side quarter-panel athletic overlays & stitched seams
+  // Quarter-panel athletic suede overlays & athletic side speed-stripes
   ctx.fillStyle = highlightPanel;
-  ctx.globalAlpha = 0.28;
-  ctx.fillRect(size * 0.14, size * 0.18, size * 0.18, size * 0.68);
-  ctx.fillRect(size * 0.68, size * 0.18, size * 0.18, size * 0.68);
+  ctx.globalAlpha = 0.44;
+  ctx.fillRect(size * 0.14, size * 0.2, size * 0.16, size * 0.66);
+  ctx.fillRect(size * 0.7, size * 0.2, size * 0.16, size * 0.66);
   ctx.globalAlpha = 1;
 
-  for (const sx of [size * 0.14, size * 0.32, size * 0.68, size * 0.86]) {
+  // Contrast side racing trim piping
+  ctx.fillStyle = trimHex;
+  ctx.globalAlpha = 0.78;
+  ctx.fillRect(size * 0.21, size * 0.22, 4, size * 0.58);
+  ctx.fillRect(size * 0.77, size * 0.22, 4, size * 0.58);
+  ctx.globalAlpha = 1;
+
+  for (const sx of [size * 0.14, size * 0.3, size * 0.7, size * 0.86]) {
     ctx.strokeStyle = seamDark;
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.4;
     ctx.beginPath();
     ctx.moveTo(sx, size * 0.16);
     ctx.lineTo(sx, size * 0.88);
     ctx.stroke();
 
-    bCtx.strokeStyle = '#525252';
-    bCtx.lineWidth = 3;
+    bCtx.strokeStyle = '#505050';
+    bCtx.lineWidth = 2.8;
     bCtx.beginPath();
     bCtx.moveTo(sx, size * 0.16);
     bCtx.lineTo(sx, size * 0.88);
     bCtx.stroke();
 
-    // Fine contrasting stitch line
+    // Fine double contrast stitch line
     ctx.strokeStyle = trimHex;
-    ctx.globalAlpha = 0.45;
+    ctx.globalAlpha = 0.5;
     ctx.lineWidth = 1.2;
-    ctx.setLineDash([4, 4]);
+    ctx.setLineDash([4, 3]);
     ctx.beginPath();
     ctx.moveTo(sx + 3, size * 0.18);
     ctx.lineTo(sx + 3, size * 0.86);
@@ -2267,15 +2357,24 @@ export function createBootTextures(
     ctx.globalAlpha = 1;
   }
 
-  // Toe-box flex creases
+  // Toe-box flex creases & reinforced toe cap curve
+  ctx.strokeStyle = seamDark;
+  ctx.globalAlpha = 0.32;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(size * 0.18, size * 0.8);
+  ctx.quadraticCurveTo(size * 0.5, size * 0.74, size * 0.82, size * 0.8);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
   for (let c = 0; c < 3; c++) {
-    const cy = size * (0.72 + c * 0.05);
+    const cy = size * (0.64 + c * 0.045);
     ctx.strokeStyle = seamDark;
     ctx.globalAlpha = 0.25;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.moveTo(size * 0.25, cy);
-    ctx.quadraticCurveTo(size * 0.5, cy + 4, size * 0.75, cy);
+    ctx.moveTo(size * 0.28, cy);
+    ctx.quadraticCurveTo(size * 0.5, cy + 3, size * 0.72, cy);
     ctx.stroke();
     ctx.globalAlpha = 1;
   }

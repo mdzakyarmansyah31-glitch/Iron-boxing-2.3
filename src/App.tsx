@@ -27,6 +27,7 @@ import {
 } from './data/tournament';
 import { soundEngine } from './engine/audio';
 import { BoxingSceneController, FightConfig } from './engine/BoxingScene';
+import { normalizeHairStyle } from './engine/hairStrandHelpers';
 import {
   ArenaId,
   AttackType,
@@ -110,6 +111,12 @@ function loadSavedCareer(): CareerState | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CareerState;
     if (!parsed || typeof parsed.week !== 'number' || !parsed.stats) return null;
+    if (parsed.customAppearance) {
+      parsed.customAppearance = {
+        ...parsed.customAppearance,
+        hairStyle: normalizeHairStyle(parsed.customAppearance.hairStyle),
+      };
+    }
     return parsed;
   } catch {
     return null;
@@ -242,6 +249,36 @@ function loadSavedTournament(): TournamentState | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as TournamentState;
     if (!parsed || !Array.isArray(parsed.matches) || parsed.matches.length !== 7) return null;
+    parsed.matches = parsed.matches.map((m) => ({
+      ...m,
+      fighterA: m.fighterA
+        ? {
+            ...m.fighterA,
+            appearance: {
+              ...m.fighterA.appearance,
+              hairStyle: normalizeHairStyle(m.fighterA.appearance.hairStyle),
+            },
+          }
+        : m.fighterA,
+      fighterB: m.fighterB
+        ? {
+            ...m.fighterB,
+            appearance: {
+              ...m.fighterB.appearance,
+              hairStyle: normalizeHairStyle(m.fighterB.appearance.hairStyle),
+            },
+          }
+        : m.fighterB,
+      winner: m.winner
+        ? {
+            ...m.winner,
+            appearance: {
+              ...m.winner.appearance,
+              hairStyle: normalizeHairStyle(m.winner.appearance.hairStyle),
+            },
+          }
+        : m.winner,
+    }));
     return parsed;
   } catch {
     return null;
@@ -409,6 +446,46 @@ export default function App() {
       }
     });
     sceneRef.current = controller;
+
+    // Support ?autostart=1 (direct fight) and ?screen=title&fighter=morales for instant verification
+    const params = new URLSearchParams(window.location.search);
+    const fighterParam = params.get('fighter');
+    const requestedFighter = fighterParam
+      ? PLAYABLE_FIGHTERS.find((f) => f.id === fighterParam) ?? PLAYABLE_FIGHTERS[0]
+      : PLAYABLE_FIGHTERS[0];
+    if (params.get('autostart') === '1') {
+      const oppFighter =
+        PLAYABLE_FIGHTERS.find((f) => f.id !== requestedFighter.id) ?? PLAYABLE_FIGHTERS[1];
+      const opp = fighterToOpponent(oppFighter);
+      const config: FightConfig = {
+        playerProfile: requestedFighter,
+        playerName: requestedFighter.name,
+        playerStats: requestedFighter.baseStats,
+        playerSharpness: 75,
+        playerEnergy: 100,
+        opponent: opp,
+        rounds: 3,
+        roundSeconds: 75,
+        hasCareerBelt: false,
+        announcerVoice: settings.announcerVoice,
+        arenaId: 'iron_garden',
+        playerCorner: 'red',
+      };
+      setSelectedFighter(requestedFighter);
+      setActiveFightMeta({
+        fightKind: 'free',
+        playerName: requestedFighter.name,
+        opponent: opp,
+        lastConfig: config,
+      });
+      controller.startFight(config);
+      setScreen('fighting');
+    } else if (params.get('screen') === 'title') {
+      setSelectedFighter(requestedFighter);
+      setWaitingFighter(requestedFighter);
+      controller.setupWaitingRoom(requestedFighter, Boolean(fighterParam));
+      setScreen('title');
+    }
 
     return () => {
       window.clearTimeout(loadingTimersRef.current.swap);
@@ -1056,7 +1133,7 @@ export default function App() {
   }, []);
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden bg-[#090b10]">
+    <div data-state={screen} className="relative w-screen h-screen overflow-hidden bg-[#090b10]">
       {/* Isolated WebGL Canvas Container */}
       <div ref={canvasMountRef} className="fixed inset-0 z-0" />
 

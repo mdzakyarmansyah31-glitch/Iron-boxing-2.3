@@ -28,6 +28,8 @@ import {
   applyUndisputedFootworkAndIdle,
   CombatPoseAngles,
 } from './boxingPoseEvaluator';
+import { computeShortsSkinWeights, smoothRange } from './boxerGeometryHelpers';
+import { generateMicroHairPlacements, isCurlyMicroHairStyle } from './hairStrandHelpers';
 
 const _combatPose: CombatPoseAngles = {
   pelvisYOffset: 0,
@@ -117,6 +119,8 @@ export interface HairStrandHandle {
   baseRotZ: number;
   flexScale: number;
   phaseOffset: number;
+  isCrown?: boolean;
+  inwardClamp?: number;
 }
 
 export interface BoxerRig {
@@ -138,6 +142,8 @@ export interface BoxerRig {
   rightHip: THREE.Group;
   rightKnee: THREE.Group;
   rightAnkle: THREE.Group;
+  leftShortsClothBone: THREE.Bone;
+  rightShortsClothBone: THREE.Bone;
   leftGloveWorldPos: THREE.Vector3;
   rightGloveWorldPos: THREE.Vector3;
   headWorldPos: THREE.Vector3;
@@ -153,6 +159,8 @@ export interface BoxerRig {
   torsoMat: THREE.MeshPhysicalMaterial;
   headMat: THREE.MeshPhysicalMaterial;
   hairMat: THREE.MeshPhysicalMaterial;
+  hairStrandMat?: THREE.MeshPhysicalMaterial;
+  hairMicroMat?: THREE.MeshPhysicalMaterial;
   gloveMat: THREE.MeshPhysicalMaterial;
   shortsMat: THREE.MeshPhysicalMaterial;
   shortsLeftMat: THREE.MeshPhysicalMaterial;
@@ -210,6 +218,22 @@ export interface BoxerAnimState {
   hairSpringZ: number;
   hairVelX: number;
   hairVelZ: number;
+  prevHeadRotX?: number;
+  prevHeadRotY?: number;
+  prevHeadRotZ?: number;
+  shortsClothLX?: number;
+  shortsClothLZ?: number;
+  shortsClothLVX?: number;
+  shortsClothLVZ?: number;
+  shortsClothRX?: number;
+  shortsClothRZ?: number;
+  shortsClothRVX?: number;
+  shortsClothRVZ?: number;
+  shortsClothLFlare?: number;
+  shortsClothRFlare?: number;
+  prevLHipRotX?: number;
+  prevRHipRotX?: number;
+  prevPelvisYPos?: number;
   guardShock: number;
   sweatLevel?: number;
   bruiseLevel?: number;
@@ -639,6 +663,13 @@ interface StylizedUniforms {
   uSubsurfaceColor: { value: THREE.Color };
 }
 
+interface HairPhysicsUniforms {
+  uHairSpring: { value: THREE.Vector2 };
+  uHairTime: { value: number };
+  uHairSpeed: { value: number };
+  uHairNeckClear: { value: number };
+}
+
 interface StylizedShaderOptions {
   kind: 'skin' | 'hair' | 'gear';
   rimStrength: number;
@@ -646,11 +677,13 @@ interface StylizedShaderOptions {
   rimColor: THREE.Color;
   subsurfaceStrength?: number;
   subsurfaceColor?: THREE.Color;
+  enableMicroHairPhysics?: boolean;
 }
 
 /**
  * Injects a lightweight stylized PBR rim + warm dermal subsurface wrap pass into Three.js
  * Standard/Physical materials while sharing compiled GLSL programs via customProgramCacheKey.
+ * Optionally attaches GPU vertex-shader hair spring physics for InstancedMesh micro-strands.
  */
 function applyStylizedPbrShader(
   mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
@@ -663,17 +696,62 @@ function applyStylizedPbrShader(
     uSubsurfaceStrength: { value: opts.subsurfaceStrength ?? 0 },
     uSubsurfaceColor: { value: (opts.subsurfaceColor ?? new THREE.Color(0xc8563c)).clone() },
   };
+  const hairPhys: HairPhysicsUniforms | null = opts.enableMicroHairPhysics
+    ? {
+        uHairSpring: { value: new THREE.Vector2(0, 0) },
+        uHairTime: { value: 0 },
+        uHairSpeed: { value: 0 },
+        uHairNeckClear: { value: 0 },
+      }
+    : null;
   mat.userData.stylizedUniforms = uniforms;
   mat.userData.baseRimStrength = opts.rimStrength;
   mat.userData.baseSubsurfaceStrength = opts.subsurfaceStrength ?? 0;
+  if (hairPhys) {
+    mat.userData.hairPhysicsUniforms = hairPhys;
+  }
 
-  mat.customProgramCacheKey = () => `ironring_stylized_pbr_v1_${opts.kind}`;
+  mat.customProgramCacheKey = () =>
+    `ironring_stylized_pbr_v2_${opts.kind}${hairPhys ? '_microhair' : ''}`;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uRimStrength = uniforms.uRimStrength;
     shader.uniforms.uRimPower = uniforms.uRimPower;
     shader.uniforms.uRimColor = uniforms.uRimColor;
     shader.uniforms.uSubsurfaceStrength = uniforms.uSubsurfaceStrength;
     shader.uniforms.uSubsurfaceColor = uniforms.uSubsurfaceColor;
+
+    if (hairPhys) {
+      shader.uniforms.uHairSpring = hairPhys.uHairSpring;
+      shader.uniforms.uHairTime = hairPhys.uHairTime;
+      shader.uniforms.uHairSpeed = hairPhys.uHairSpeed;
+      shader.uniforms.uHairNeckClear = hairPhys.uHairNeckClear;
+
+      shader.vertexShader =
+        `attribute vec4 aHairMeta;
+uniform vec2 uHairSpring;
+uniform float uHairTime;
+uniform float uHairSpeed;
+uniform float uHairNeckClear;
+` +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+          {
+            float tipWeight = pow( clamp( -position.y / 0.055, 0.0, 1.0 ), 1.35 ) * aHairMeta.x;
+            float phase = aHairMeta.y;
+            float angY = aHairMeta.z;
+            float sinY = sin( angY );
+            float cosY = cos( angY );
+            float radImp = uHairSpring.y * sinY + uHairSpring.x * cosY;
+            float tanImp = uHairSpring.y * cosY - uHairSpring.x * sinY;
+            float flutter = sin( uHairTime * 8.6 + phase ) * ( 0.0022 + uHairSpeed * 0.0032 );
+            float crossFlut = cos( uHairTime * 6.4 + phase * 1.3 ) * ( 0.0018 + uHairSpeed * 0.0026 );
+            float neckLift = max( 0.0, -cosY ) * uHairNeckClear * 0.022;
+            transformed.z += ( max( -0.0016, radImp * 0.017 ) + neckLift + flutter ) * tipWeight;
+            transformed.x += ( clamp( tanImp * 0.015, -0.014, 0.014 ) + crossFlut ) * tipWeight;
+          }`,
+        );
+    }
 
     shader.fragmentShader =
       `uniform float uRimStrength;
@@ -710,9 +788,10 @@ export function buildSculptedLimbGeometry(
   length: number,
   kind: 'upperArm' | 'forearm' | 'thigh' | 'calf',
   buildRatio = 0,
+  side: -1 | 1 = 1,
 ): THREE.BufferGeometry {
-  const uSegs = 20;
-  const vSegs = 16;
+  const uSegs = 22;
+  const vSegs = 18;
   const positions: number[] = [];
   const uvs: number[] = [];
   const indices: number[] = [];
@@ -728,35 +807,35 @@ export function buildSculptedLimbGeometry(
     let backBulge = 0;
 
     if (kind === 'upperArm') {
-      // Taper top inside deltoid sleeve, swell through bicep/tricep belly, flare gently into elbow epicondyles
       const sinM = Math.sin(t * Math.PI);
       const topTuck = t < 0.22 ? THREE.MathUtils.lerp(0.84, 1.0, Math.sin((t / 0.22) * (Math.PI / 2))) : 1;
-      const elbowFlare = t > 0.84 ? Math.sin(((t - 0.84) / 0.16) * (Math.PI / 2)) * 0.0032 : 0;
-      rx = (THREE.MathUtils.lerp(0.057, 0.044, t) + sinM * 0.0125) * topTuck * mScale + elbowFlare;
-      rz = (THREE.MathUtils.lerp(0.058, 0.043, t) + sinM * 0.0145) * topTuck * mScale;
-      frontBulge = Math.sin(Math.pow(t, 0.85) * Math.PI) * 0.013 * topTuck * mScale; // Bicep peak
-      backBulge = Math.sin(Math.pow(1 - t * 0.8, 1.4) * Math.PI) * 0.0085 * topTuck * mScale; // Tricep
+      const botTuck = t > 0.9 ? smoothRange(t, 0.9, 1.0) * 0.008 : 0;
+      rx = (THREE.MathUtils.lerp(0.057, 0.0445, t) + sinM * 0.0125) * topTuck * mScale - botTuck;
+      rz = (THREE.MathUtils.lerp(0.058, 0.0435, t) + sinM * 0.0145) * topTuck * mScale - botTuck;
+      frontBulge = Math.sin(Math.pow(t, 0.85) * Math.PI) * 0.013 * topTuck * mScale;
+      backBulge = Math.sin(Math.pow(1 - t * 0.8, 1.4) * Math.PI) * 0.0085 * topTuck * mScale;
     } else if (kind === 'forearm') {
-      // Proximal elbow root blends smoothly into cap, brachioradialis swells upper third, flat oval wrist
       const upperBell = Math.sin(Math.pow(t, 0.55) * Math.PI);
-      const rootMatch = t < 0.12 ? (1 - t / 0.12) * 0.0025 : 0;
-      rx = (THREE.MathUtils.lerp(0.046, 0.036, t) + upperBell * 0.0115) * mScale + rootMatch;
-      rz = (THREE.MathUtils.lerp(0.044, 0.025, t) + upperBell * 0.01) * mScale + rootMatch;
+      const topTuck = t < 0.1 ? (1 - t / 0.1) * 0.007 : 0;
+      rx = (THREE.MathUtils.lerp(0.045, 0.036, t) + upperBell * 0.0115) * mScale - topTuck;
+      rz = (THREE.MathUtils.lerp(0.0435, 0.025, t) + upperBell * 0.01) * mScale - topTuck;
       frontBulge = Math.sin(Math.min(1, t * 2.2) * Math.PI) * 0.0065 * mScale;
     } else if (kind === 'thigh') {
-      // Heavy quad teardrop & hamstring sweep tapering cleanly into patellar joint
+      // Athletic quadriceps sweep tucking smoothly into patella socket
       const midQuad = Math.sin(Math.pow(t, 0.72) * Math.PI);
-      rx = (THREE.MathUtils.lerp(0.09, 0.057, t) + midQuad * 0.0155) * mScale;
-      rz = (THREE.MathUtils.lerp(0.093, 0.059, t) + midQuad * 0.0195) * mScale;
-      frontBulge = Math.sin(Math.pow(t, 0.75) * Math.PI) * 0.015 * mScale;
-      backBulge = Math.sin(Math.pow(t, 0.55) * Math.PI) * 0.009 * mScale;
+      const kneeTuck = t > 0.88 ? smoothRange(t, 0.88, 1.0) * 0.0085 : 0;
+      rx = (THREE.MathUtils.lerp(0.089, 0.0545, t) + midQuad * 0.0145) * mScale - kneeTuck;
+      rz = (THREE.MathUtils.lerp(0.092, 0.0565, t) + midQuad * 0.0185) * mScale - kneeTuck;
+      frontBulge = Math.sin(Math.pow(t, 0.78) * Math.PI) * 0.014 * mScale;
+      backBulge = Math.sin(Math.pow(t, 0.52) * Math.PI) * 0.009 * mScale;
     } else {
-      // Calf: prominent gastrocnemius in upper half, slim Achilles tendon above boot
-      const calfBell = Math.exp(-Math.pow((t - 0.34) / 0.24, 2));
-      const kneeRoot = t < 0.12 ? (1 - t / 0.12) * 0.003 : 0;
-      rx = (THREE.MathUtils.lerp(0.056, 0.038, t) + calfBell * 0.0165) * mScale + kneeRoot;
-      rz = (THREE.MathUtils.lerp(0.057, 0.042, t) + calfBell * 0.0195) * mScale + kneeRoot;
-      backBulge = calfBell * 0.019 * mScale;
+      // Calf: sculpted medial/lateral gastrocnemius, sharp tibial shin crest, slim Achilles tendon
+      const calfBell = Math.exp(-Math.pow((t - 0.34) / 0.23, 2));
+      const kneeTuck = t < 0.1 ? (1 - t / 0.1) * 0.0075 : 0;
+      const achillesPinch = t > 0.65 ? smoothRange(t, 0.65, 1.0) * 0.0065 : 0;
+      rx = (THREE.MathUtils.lerp(0.0535, 0.035, t) + calfBell * 0.0155) * mScale - kneeTuck - achillesPinch * 0.45;
+      rz = (THREE.MathUtils.lerp(0.0555, 0.041, t) + calfBell * 0.0185) * mScale - kneeTuck;
+      backBulge = calfBell * 0.0195 * mScale;
     }
 
     for (let ix = 0; ix <= uSegs; ix++) {
@@ -764,11 +843,61 @@ export function buildSculptedLimbGeometry(
       const angle = (u - 0.5) * Math.PI * 2;
       const sinA = Math.sin(angle);
       const cosA = Math.cos(angle);
+      const outDot = sinA * side; // +1 = outer lateral, -1 = inner medial
 
-      const x = sinA * rx;
+      let x = sinA * rx;
       let z = cosA * rz;
       if (cosA > 0) z += Math.pow(cosA, 1.4) * frontBulge;
       else z -= Math.pow(-cosA, 1.4) * backBulge;
+
+      if (kind === 'thigh') {
+        // Vastus lateralis outer quad curve (mid-upper thigh)
+        if (outDot > 0.05) {
+          const latCurve = Math.exp(-Math.pow((t - 0.44) / 0.28, 2));
+          x += side * Math.pow(outDot, 1.2) * latCurve * 0.0085 * mScale;
+        }
+        // Vastus medialis (VMO) athletic teardrop bulge just above inner knee
+        if (outDot < -0.1 && cosA > 0.08) {
+          const vmoCurve = Math.exp(-Math.pow((t - 0.75) / 0.16, 2));
+          const vmoMask = Math.pow(-outDot, 0.9) * Math.pow(cosA, 0.7);
+          x -= side * vmoMask * vmoCurve * 0.0072 * mScale;
+          z += vmoMask * vmoCurve * 0.0088 * mScale;
+        }
+        // Rectus femoris central anterior quad ridge
+        if (cosA > 0.55) {
+          z += Math.pow((cosA - 0.55) / 0.45, 1.4) * Math.sin(t * Math.PI) * 0.0055 * mScale;
+        }
+        // Popliteal hollow behind knee
+        if (t > 0.78 && cosA < -0.3) {
+          const pop = smoothRange(t, 0.78, 1.0) * Math.pow(-cosA, 1.5);
+          z += pop * 0.006;
+        }
+      } else if (kind === 'calf') {
+        // Sharp anterior tibial shin crest instead of cylindrical pipe
+        if (cosA > 0.65) {
+          const shinRidge = Math.pow((cosA - 0.65) / 0.35, 1.5) * Math.sin(THREE.MathUtils.clamp(t, 0.08, 0.88) * Math.PI);
+          z += shinRidge * 0.0068;
+          x *= 1 - shinRidge * 0.08;
+        }
+        // Twin gastrocnemius calf heads & subtle medial-lateral split groove
+        if (cosA < -0.18 && t > 0.14 && t < 0.62) {
+          const medialHead = outDot < 0 ? Math.exp(-Math.pow((t - 0.38) / 0.16, 2)) * (-outDot) : 0;
+          const latHead = outDot > 0 ? Math.exp(-Math.pow((t - 0.31) / 0.15, 2)) * outDot : 0;
+          const splitGroove = Math.abs(sinA) < 0.28 ? (1 - Math.abs(sinA) / 0.28) * Math.exp(-Math.pow((t - 0.35) / 0.16, 2)) : 0;
+          z -= (medialHead * 0.0075 + latHead * 0.0062 - splitGroove * 0.0045) * mScale;
+          x += (outDot > 0 ? latHead : -medialHead) * side * 0.0045 * mScale;
+        }
+        // Slim sculpted Achilles tendon taper above ankle
+        if (t > 0.62) {
+          const achT = smoothRange(t, 0.62, 0.96);
+          if (Math.abs(sinA) > 0.28 && cosA < 0.25) {
+            x *= 1 - achT * 0.16 * (1 - Math.abs(cosA));
+          }
+          if (cosA < -0.68) {
+            z -= achT * Math.pow((-cosA - 0.68) / 0.32, 1.3) * 0.0045;
+          }
+        }
+      }
 
       positions.push(x, y, z);
       uvs.push(u, 1 - t);
@@ -782,6 +911,267 @@ export function buildSculptedLimbGeometry(
       const c = (iy + 1) * (uSegs + 1) + ix;
       const d = c + 1;
       indices.push(a, d, b, a, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Custom sculpted anatomical human patella & femoral condyle knee joint (eliminates spherical ball knees)
+ */
+function buildSculptedKneeGeometry(buildRatio = 0): THREE.BufferGeometry {
+  const mScale = 1 + THREE.MathUtils.clamp(buildRatio, -0.16, 0.16) * 0.4;
+  const geo = new THREE.SphereGeometry(0.0525 * mScale, 16, 12);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i) * 1.03;
+    const y = pos.getY(i) * 1.18;
+    let z = pos.getZ(i);
+    if (z > 0.015) {
+      // Sculpted slightly flat patella shield rather than spherical bulb
+      const patella = THREE.MathUtils.clamp((z - 0.015) / 0.037, 0, 1);
+      z = 0.015 + patella * 0.039 * (1 - Math.abs(y) * 3.4);
+      if (y > -0.025 && y < 0.022 && Math.abs(x) < 0.024) {
+        z += 0.004 * (1 - Math.abs(x) / 0.024);
+      }
+    } else if (z < -0.01) {
+      // Subtle hamstring/popliteal recess behind knee
+      z *= 0.88;
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Sculpted anatomical athletic boxing boot foot last (asymmetric toe-box, snug midfoot arch,
+ * cupped heel counter, toe spring, zero capsule look) in ankle local space.
+ */
+function buildSculptedBoxingBootFootGeometry(side: -1 | 1): THREE.BufferGeometry {
+  const uSegs = 20; // around cross section
+  const vSegs = 16; // heel (-0.056) -> toe (+0.168)
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const t = iv / vSegs; // 0 = heel back (-0.056), 1 = toe tip (+0.168)
+    const z = THREE.MathUtils.lerp(-0.056, 0.168, t);
+
+    // Foot outline profile: snug heel -> slim midfoot arch -> wider forefoot ball -> anatomical tapered toe
+    const heelW = 0.037;
+    const midW = 0.04;
+    const ballW = 0.049;
+    let halfW: number;
+    if (t < 0.32) {
+      halfW = THREE.MathUtils.lerp(heelW, midW, smoothRange(t, 0, 0.32));
+    } else if (t < 0.68) {
+      halfW = THREE.MathUtils.lerp(midW, ballW, smoothRange(t, 0.32, 0.68));
+    } else {
+      halfW = ballW * Math.cos(smoothRange(t, 0.68, 1.0) * (Math.PI * 0.49));
+    }
+    halfW = Math.max(0.004, halfW);
+
+    // Sole bottom sits at y = -0.054 (above 8mm rubber outsole reaching y = -0.062), rising gently at toe spring
+    const toeSpring = t > 0.72 ? Math.pow((t - 0.72) / 0.28, 1.7) * 0.0075 : 0;
+    const archLift = Math.exp(-Math.pow((t - 0.38) / 0.13, 2)) * 0.003;
+    const yBottom = -0.054 + toeSpring;
+
+    // Dorsal vamp height: ankle throat at t=0.22 (+0.022), sloping smoothly down to low athletic toe box at t=0.88 (-0.022)
+    let yTop: number;
+    if (t < 0.22) {
+      yTop = THREE.MathUtils.lerp(-0.008, 0.022, smoothRange(t, 0, 0.22));
+    } else if (t < 0.72) {
+      yTop = THREE.MathUtils.lerp(0.022, -0.017, smoothRange(t, 0.22, 0.72));
+    } else {
+      yTop = THREE.MathUtils.lerp(-0.017, -0.041 + toeSpring, Math.pow(smoothRange(t, 0.72, 1.0), 1.35));
+    }
+    const heelClose = t < 0.08 ? Math.sin((t / 0.08) * (Math.PI * 0.5)) : 1;
+    const tipClose = t > 0.93 ? Math.cos(((t - 0.93) / 0.07) * (Math.PI * 0.5)) : 1;
+    const endCap = Math.min(heelClose, tipClose);
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const ang = (u - 0.5) * Math.PI * 2; // 0 = top center, ±PI = sole bottom
+      const sinA = Math.sin(ang);
+      const cosA = Math.cos(ang);
+      const outDot = sinA * side; // +1 = lateral pinky side, -1 = medial big-toe/arch side
+
+      // Asymmetric anatomical big-toe forward fullness & medial arch tuck
+      const medialArchCut = outDot < -0.15 ? archLift * (-outDot) : 0;
+      const toeAsym = t > 0.62 ? (outDot < 0 ? 0.004 : -0.003) * smoothRange(t, 0.62, 0.95) : 0;
+      const xSignW = (halfW + toeAsym) * endCap;
+      let x = sinA * xSignW;
+      // Flat athletic shoe sole profile on underside (cosA < 0), smooth rounded vamp on top
+      let y: number;
+      if (cosA >= 0) {
+        const dome = Math.pow(cosA, 0.75);
+        y = THREE.MathUtils.lerp(yBottom + 0.008, yTop, dome);
+      } else {
+        const flatBottom = Math.pow(-cosA, 0.42);
+        y = THREE.MathUtils.lerp(yBottom + 0.008, yBottom + medialArchCut, flatBottom);
+      }
+      if (t < 0.06 || t > 0.94) {
+        y = THREE.MathUtils.lerp((yBottom + yTop) * 0.5, y, endCap);
+      }
+
+      positions.push(x, y, z);
+      uvs.push(u, t);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      // Outward-facing winding: (b - a = +X, d - a = +X+Z) -> (d - a) x (b - a) = +Y outward
+      indices.push(a, d, b, a, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Low-profile contoured athletic boxing rubber outsole resting flush at y = -0.062 with
+ * midfoot arch, subtle heel stabilizer, and wrap-up toe bumper.
+ */
+function buildSculptedBoxingBootSoleGeometry(side: -1 | 1): THREE.BufferGeometry {
+  const uSegs = 20;
+  const vSegs = 14;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const t = iv / vSegs;
+    const z = THREE.MathUtils.lerp(-0.059, 0.171, t);
+
+    let halfW: number;
+    if (t < 0.32) {
+      halfW = THREE.MathUtils.lerp(0.039, 0.041, smoothRange(t, 0, 0.32));
+    } else if (t < 0.68) {
+      halfW = THREE.MathUtils.lerp(0.041, 0.051, smoothRange(t, 0.32, 0.68));
+    } else {
+      halfW = 0.051 * Math.cos(smoothRange(t, 0.68, 1.0) * (Math.PI * 0.49));
+    }
+    halfW = Math.max(0.005, halfW);
+
+    const toeSpring = t > 0.72 ? Math.pow((t - 0.72) / 0.28, 1.7) * 0.0085 : 0;
+    const archCurve = Math.exp(-Math.pow((t - 0.38) / 0.12, 2)) * 0.0028;
+    const yBottom = -0.062 + toeSpring + archCurve;
+    const wrapLip = t > 0.82 ? 0.0045 : t < 0.14 ? 0.0035 : 0;
+    const yTop = yBottom + 0.011 + wrapLip;
+
+    const endCap = Math.min(
+      t < 0.08 ? Math.sin((t / 0.08) * (Math.PI * 0.5)) : 1,
+      t > 0.92 ? Math.cos(((t - 0.92) / 0.08) * (Math.PI * 0.5)) : 1,
+    );
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const ang = (u - 0.5) * Math.PI * 2;
+      const sinA = Math.sin(ang);
+      const cosA = Math.cos(ang);
+      const outDot = sinA * side;
+      const toeAsym = t > 0.62 ? (outDot < 0 ? 0.0038 : -0.0028) * smoothRange(t, 0.62, 0.95) : 0;
+      const x = sinA * (halfW + toeAsym) * endCap;
+      const yMid = (yBottom + yTop) * 0.5;
+      const y = THREE.MathUtils.lerp(yMid, cosA >= 0 ? yTop : yBottom, Math.pow(Math.abs(cosA), 0.35) * endCap);
+      positions.push(x, y, z);
+      uvs.push(u, t);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      // Outward-facing winding for rubber outsole
+      indices.push(a, d, b, a, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Anatomical mid-top or tall laced boxing boot shaft hugging the lower calf & Achilles,
+ * with sculpted Achilles back dip and open front lacing throat (zero bare CylinderGeometry).
+ */
+function buildSculptedBoxingBootShaftGeometry(
+  tall: boolean,
+  buildRatio = 0,
+): THREE.BufferGeometry {
+  const uSegs = 22;
+  const vSegs = tall ? 14 : 9;
+  const mScale = 1 + THREE.MathUtils.clamp(buildRatio, -0.16, 0.16) * 0.42;
+  const yBot = -0.388;
+  const yTopBase = tall ? -0.112 : -0.238;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const s = iv / vSegs; // 0 = ankle root (-0.388), 1 = top boot collar
+    const pyBase = THREE.MathUtils.lerp(yBot, yTopBase, s);
+    const tCalf = THREE.MathUtils.clamp(-pyBase / 0.36, 0, 1);
+    const calfBell = Math.exp(-Math.pow((tCalf - 0.34) / 0.23, 2));
+    const achillesPinch = tCalf > 0.65 ? smoothRange(tCalf, 0.65, 1.0) * 0.0065 : 0;
+    const rx =
+      (THREE.MathUtils.lerp(0.054, 0.036, tCalf) + calfBell * 0.0155) * mScale -
+      achillesPinch * 0.45 +
+      0.0048;
+    const rz =
+      (THREE.MathUtils.lerp(0.056, 0.042, tCalf) + calfBell * 0.0185) * mScale + 0.0062;
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const ang = (u - 0.5) * Math.PI * 2;
+      const sinA = Math.sin(ang);
+      const cosA = Math.cos(ang);
+
+      // Subtle collar dip in back (Achilles notch) & raised front eyestay tongue pocket
+      const backDip = cosA < -0.3 ? Math.pow(-cosA, 1.2) * (tall ? 0.008 : 0.015) * s : 0;
+      const frontThroat = cosA > 0.72 ? Math.pow((cosA - 0.72) / 0.28, 1.4) * 0.004 : 0;
+      const py = pyBase - backDip;
+      const x = sinA * rx;
+      const z = cosA * rz - frontThroat + (s < 0.25 ? (1 - s / 0.25) * 0.004 * Math.max(0, cosA) : 0);
+
+      positions.push(x, py, z);
+      uvs.push(u, s);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      // Shaft sweeps upward (+Y), so outward-facing winding is (a, b, d, a, d, c)
+      indices.push(a, b, d, a, d, c);
     }
   }
 
@@ -1143,7 +1533,8 @@ function weldCoincidentVertexNormals(geo: THREE.BufferGeometry): void {
 /**
  * Custom seamless, skinned manifold boxing trunks geometry running continuously from the lower
  * abdomen waistband (y = +0.164 in pelvis space) across hips and curved crotch gusset down
- * into both thigh sleeves (y = -0.335), bound to pelvisBone (0), leftHipBone (1), rightHipBone (2).
+ * into both thigh sleeves (y = -0.335), bound to pelvisBone (0), leftHipBone (1), rightHipBone (2),
+ * leftShortsClothBone (3), and rightShortsClothBone (4) for realistic secondary fabric & ragdoll sway.
  */
 export function buildUnifiedShortsGeometry(
   buildRatio = 0,
@@ -1152,15 +1543,15 @@ export function buildUnifiedShortsGeometry(
   const bScale = THREE.MathUtils.clamp(buildRatio, -0.14, 0.14);
   const waistThick = 1 + bScale * 0.34;
   const hipScale = 1 + bScale * 0.38;
-  const thighScale = 1 + bScale * 0.44;
+  const thighScale = 1 + bScale * 0.48; // Matches sculpted thigh muscle scale so legs never poke out
 
   const H = 20; // segments around each outer half (front -> outer -> back)
   const M = 10; // segments across inner crotch/medial thigh (must be even for clean medial UV seam)
   const halfM = M / 2;
 
   const hipCenter = 0.106;
-  const rxHip = Math.max(0.114, 0.118 * thighScale);
-  const rzHip = 0.122 * thighScale;
+  const rxHip = Math.max(0.118, 0.123 * thighScale);
+  const rzHip = Math.max(0.124, 0.129 * thighScale);
   const alphaRight = Math.asin(-hipCenter / rxHip); // front crotch angle on +X ellipse
   const alphaLeft = Math.asin(hipCenter / rxHip); // front crotch angle on -X ellipse
   const zCrotch = rzHip * Math.cos(alphaRight);
@@ -1179,31 +1570,28 @@ export function buildUnifiedShortsGeometry(
     v: number,
     legSide: -1 | 0 | 1,
     isSaddleRow = false,
+    clothWeight = 0,
   ) => {
     positions.push(x, y, z);
     uvs.push(u, v);
 
-    if (isSaddleRow && Math.abs(x) < 0.005) {
+    const w = computeShortsSkinWeights(y, x, legSide, isSaddleRow, clothWeight);
+    if (w.hipW <= 0) {
       skinIndices.push(0, 1, 2, 0);
       skinWeights.push(1, 0, 0, 0);
       return;
     }
 
-    const hipDrop = THREE.MathUtils.smoothstep(y, 0.0, -0.18);
-    const latMask = THREE.MathUtils.smoothstep(Math.abs(x), 0.006, 0.085);
-    const thighRamp =
-      legSide === 0 || isSaddleRow ? 0 : THREE.MathUtils.smoothstep(y, -0.072, -0.175);
-    const hipW = THREE.MathUtils.clamp(Math.max(hipDrop * latMask * 0.68, thighRamp), 0, 1);
     const sideChoice = legSide !== 0 ? legSide : x < 0 ? -1 : 1;
     const boneIdx = sideChoice < 0 ? 1 : 2;
+    const clothBoneIdx = sideChoice < 0 ? 3 : 4;
 
-    skinIndices.push(0, boneIdx, 0, 0);
-    skinWeights.push(1 - hipW, hipW, 0, 0);
+    skinIndices.push(0, boneIdx, clothBoneIdx, 0);
+    skinWeights.push(w.pelvisW, w.rigidHipW, w.clothW, 0);
   };
 
   // Sample an upper torso-to-hip cross section vertex for right (+1) or left (-1) half
   const evalUpperPoint = (side: -1 | 1, k: number, y: number): [number, number, number] => {
-    // Waistband top (+0.164 .. +0.084) -> hip fullness (+0.084 .. -0.068)
     let rx: number;
     let rz: number;
     let zShift = -0.004;
@@ -1211,16 +1599,16 @@ export function buildUnifiedShortsGeometry(
 
     if (y >= 0.084) {
       const tw = (0.164 - y) / 0.08; // 0 = top waist (+0.164), 1 = waist seam (+0.084)
-      rx = THREE.MathUtils.lerp(0.156 * waistThick, 0.172 * hipScale, tw);
-      rz = THREE.MathUtils.lerp(0.114 * waistThick, 0.123 * hipScale, tw);
+      rx = THREE.MathUtils.lerp(0.159 * waistThick, 0.174 * hipScale, tw);
+      rz = THREE.MathUtils.lerp(0.118 * waistThick, 0.128 * hipScale, tw);
       zShift = THREE.MathUtils.lerp(-0.0035, -0.0045, tw);
     } else {
       const th = (0.084 - y) / 0.152; // 0 = waist seam (+0.084), 1 = split (-0.068)
       const curve = Math.sin(th * (Math.PI / 2));
-      rx = THREE.MathUtils.lerp(0.172, 0.214, curve) * hipScale;
-      rz = THREE.MathUtils.lerp(0.123, 0.136, curve) * hipScale;
-      zShift = -0.0045;
-      gluteBulge = Math.sin(th * Math.PI) * 0.011 * hipScale;
+      rx = THREE.MathUtils.lerp(0.174, 0.221, curve) * hipScale;
+      rz = THREE.MathUtils.lerp(0.128, 0.146, curve) * hipScale;
+      zShift = -0.004;
+      gluteBulge = Math.sin(th * Math.PI) * 0.013 * hipScale;
     }
 
     const t = k / H;
@@ -1232,17 +1620,22 @@ export function buildUnifiedShortsGeometry(
     let pleatR = 0;
     if (y >= 0.084) {
       const patchMask =
-        hasWaistbandPatch && cosP > 0.72 ? 1 - THREE.MathUtils.smoothstep(cosP, 0.72, 0.9) : 1;
+        hasWaistbandPatch && cosP > 0.72 ? 1 - smoothRange(cosP, 0.72, 0.9) : 1;
       const bandFade = Math.sin(((0.164 - y) / 0.08) * Math.PI);
-      pleatR = Math.sin(phi * 16) * 0.0018 * bandFade * patchMask;
+      pleatR = Math.sin(phi * 16) * 0.0016 * bandFade * patchMask;
     } else {
-      pleatR = Math.sin(phi * 9 + y * 12) * 0.0016;
+      pleatR = Math.sin(phi * 9 + y * 12) * 0.0018;
     }
+
+    // Extra front hip-flex crease allowance on lower hip so crouching/high knees never poke through
+    const hipFlexAllowance =
+      y < 0.02 && cosP > 0 ? Math.pow(cosP, 1.35) * smoothRange(y, 0.02, -0.068) * 0.014 : 0;
 
     const xOval = sinP * (rx + pleatR);
     const zOval =
       cosP * (rz + pleatR) +
       zShift +
+      hipFlexAllowance +
       (cosP < 0 ? -Math.pow(-cosP, 1.45) * gluteBulge : 0);
 
     // Target split-ring point at y = -0.068
@@ -1250,10 +1643,12 @@ export function buildUnifiedShortsGeometry(
       side === 1
         ? THREE.MathUtils.lerp(alphaRight, Math.PI - alphaRight, t)
         : THREE.MathUtils.lerp(-Math.PI - alphaLeft, alphaLeft, t);
-    const xSplit = side * hipCenter + Math.sin(thetaSplit) * rxHip;
-    const zSplit = Math.cos(thetaSplit) * rzHip;
+    const xSplit = side * hipCenter + Math.sin(thetaSplit) * (rxHip + 0.004);
+    const zSplit =
+      Math.cos(thetaSplit) * (rzHip + 0.005) +
+      (Math.cos(thetaSplit) > 0 ? Math.pow(Math.cos(thetaSplit), 1.3) * 0.016 * thighScale : 0);
 
-    const pinch = y < 0.02 ? THREE.MathUtils.smoothstep(y, 0.02, -0.068) : 0;
+    const pinch = y < 0.02 ? smoothRange(y, 0.02, -0.068) : 0;
     const x = THREE.MathUtils.lerp(xOval, xSplit, pinch);
     const z = THREE.MathUtils.lerp(zOval, zSplit, pinch);
     return [x, y, z];
@@ -1264,7 +1659,7 @@ export function buildUnifiedShortsGeometry(
     0.164, 0.146, 0.125, 0.104, 0.084, 0.064, 0.042, 0.02, 0.0, -0.018, -0.036, -0.052, -0.068,
   ];
   // Top inward bevel ring tucked slightly inside waist so no top rim shows from above
-  const waistTopPinch = [0.159, 0.149 * waistThick, 0.107 * waistThick];
+  const waistTopPinch = [0.159, 0.146 * waistThick, 0.104 * waistThick];
 
   const vForUpperY = (y: number): number => {
     if (y >= 0.084) {
@@ -1273,36 +1668,7 @@ export function buildUnifiedShortsGeometry(
     return THREE.MathUtils.lerp(0.84, 0.56, (0.084 - y) / 0.152);
   };
 
-  // Emit upper continuous trunk rings (clockwise from above: Front -> +X -> Back -> -X -> Front)
-  // Using 2*H + 1 vertices around each upper ring (0..H right, H..2H left)
-  const upperRingLen = H * 2 + 1;
   const upperRingsStart = 0;
-
-  // Inner top waistband lip row (tucked into abdomen)
-  for (let i = 0; i < upperRingLen; i++) {
-    const u = 0.5 + (i / (H * 2));
-    const phi = (u - 0.5) * Math.PI * 2;
-    pushVertex(
-      Math.sin(phi) * waistTopPinch[1],
-      waistTopPinch[0],
-      Math.cos(phi) * waistTopPinch[2] - 0.0035,
-      u > 1 ? u - 1 : u,
-      1.0,
-      0,
-    );
-  }
-  // Wait: keep U strictly continuous 0.5 -> 1.0 on right half and 0.0 -> 0.5 on left half?
-  // Note: Right half (i=0..H) has u = 0.5 -> 1.0; Left half (i=H..2H) would wrap to u=0.0 -> 0.5!
-  // Let's emit Right half and Left half cleanly with a shared UV seam at i=H (u=1.0 on right, u=0.0 on left)
-  // by rebuilding upper section cleanly with seam at Back (u=1.0 / u=0.0):
-  positions.length = 0;
-  uvs.length = 0;
-  skinIndices.length = 0;
-  skinWeights.length = 0;
-
-  // Each upper row has (2*H + 2) vertices:
-  // [0..H]: Right half Front(u=0.5) -> +X(u=0.75) -> Back(u=1.0)
-  // [H+1..2H+1]: Left half Back(u=0.0) -> -X(u=0.25) -> Front(u=0.5)
   const uRowLen = H * 2 + 2;
   const totalUpperRows = 1 + upperYs.length; // tuck lip + upperYs
 
@@ -1366,7 +1732,6 @@ export function buildUnifiedShortsGeometry(
     const splitY = -0.068;
     const hemY = -0.335;
 
-    // Collect row 0 (saddle + outer hip split ring) so rows below blend cleanly from it
     const row0Pts: [number, number, number, number, number][] = []; // [x,y,z,theta,u]
     const cx = legSide * hipCenter;
 
@@ -1381,11 +1746,11 @@ export function buildUnifiedShortsGeometry(
       row0Pts.push([x, y, z, theta, u]);
     }
 
-    // Inner crotch saddle s = 1..M (skipping s=0 since it equals k=H, duplicating seam at s=halfM)
+    // Inner crotch saddle s = 1..M
     for (let s = 1; s <= M; s++) {
       const ts = s / M;
       const z = legSide === 1 ? THREE.MathUtils.lerp(-zCrotch, zCrotch, ts) : THREE.MathUtils.lerp(zCrotch, -zCrotch, ts);
-      const y = splitY - Math.sin(ts * Math.PI) * 0.025;
+      const y = splitY - Math.sin(ts * Math.PI) * 0.022;
       const theta =
         legSide === 1
           ? THREE.MathUtils.lerp(Math.PI - alphaRight, Math.PI * 2 + alphaRight, ts)
@@ -1398,7 +1763,6 @@ export function buildUnifiedShortsGeometry(
             : THREE.MathUtils.lerp(0.5, 0.44, s / halfM);
         row0Pts.push([0, y, z, theta, u]);
       } else if (s === halfM) {
-        // First seam vertex
         const uFirst = legSide === 1 ? 0.92 : 0.44;
         const uSecond = legSide === 1 ? 0.56 : 0.08;
         row0Pts.push([0, y, z, theta, uFirst]);
@@ -1413,11 +1777,10 @@ export function buildUnifiedShortsGeometry(
       }
     }
 
-    // Emit row 0 (exactly locked onto upper ring + opposite leg crotch saddle)
     const vSplit = vForUpperY(splitY);
     for (let i = 0; i < legRowLen; i++) {
       const [x, y, z, , u] = row0Pts[i];
-      pushVertex(x, y, z, u, vSplit, legSide, true);
+      pushVertex(x, y, z, u, vSplit, legSide, true, 0);
     }
 
     // Emit rows 1 .. legSegs (down thigh) + 2 hem-tuck rows
@@ -1425,18 +1788,20 @@ export function buildUnifiedShortsGeometry(
       const isCuff = lr > legSegs;
       const tLeg = Math.min(1, lr / legSegs);
       const yBase = THREE.MathUtils.lerp(splitY, hemY, tLeg);
-      const blendXZ = THREE.MathUtils.smoothstep(tLeg, 0, 0.34);
-      const blendY = THREE.MathUtils.smoothstep(tLeg, 0, 0.3);
+      const blendXZ = THREE.MathUtils.smoothstep(tLeg, 0, 0.3);
+      const blendY = THREE.MathUtils.smoothstep(tLeg, 0, 0.28);
+      // Secondary cloth/ragdoll weight activates smoothly down sleeve (capped at 0.78 to preserve leg tracking)
+      const clothW = THREE.MathUtils.smoothstep(tLeg, 0.22, 0.95) * 0.78;
 
       let cuffRadScale = 1;
       let cuffYOffset = 0;
       let uvV = THREE.MathUtils.lerp(vSplit, 0.04, tLeg);
       if (lr === legSegs + 1) {
-        cuffRadScale = 0.935;
+        cuffRadScale = 0.96;
         cuffYOffset = 0.004;
         uvV = 0.02;
       } else if (lr === legSegs + 2) {
-        cuffRadScale = 0.855;
+        cuffRadScale = 0.92;
         cuffYOffset = 0.015;
         uvV = 0.0;
       }
@@ -1447,28 +1812,36 @@ export function buildUnifiedShortsGeometry(
         const cosT = Math.cos(theta);
         const outDot = sinT * legSide; // +1 = outer side, -1 = inner medial thigh
 
-        // Tailor thigh sleeve: full relaxed width on outer/front/back, clean clearance gap medially
-        const rMedial = (0.094 + tLeg * 0.006) * thighScale;
-        const rOuter = (0.114 + tLeg * 0.014) * thighScale;
+        // Anatomical thigh-clearing satin sleeve: generous outer flare + front quad clearance + clean medial fit
+        const rMedialBase = Math.min(0.105, (0.103 + tLeg * 0.005) * thighScale);
+        const rMedial = rMedialBase + (tLeg > 0.45 ? (tLeg - 0.45) * 0.009 * thighScale : 0);
+        const rOuter = (0.126 + tLeg * 0.021) * thighScale;
         const rX = (outDot >= 0 ? rOuter : THREE.MathUtils.lerp(rOuter, rMedial, -outDot)) * cuffRadScale;
-        const rZ = (0.115 + tLeg * 0.012) * thighScale * cuffRadScale;
+        const rZ = (0.128 + tLeg * 0.018) * thighScale * cuffRadScale;
 
-        const drape = isCuff ? 0 : Math.sin(theta * 8 + tLeg * 2.4) * 0.0022 * tLeg;
+        const frontQuadClear =
+          cosT > 0
+            ? Math.pow(cosT, 1.3) * (0.019 - tLeg * 0.002) * thighScale * cuffRadScale
+            : Math.pow(-cosT, 1.35) * 0.011 * thighScale * cuffRadScale;
+
+        const drape = isCuff
+          ? 0
+          : (Math.sin(theta * 7 + tLeg * 2.6) * 0.0024 + Math.cos(theta * 3 - tLeg * 1.8) * 0.0014) * tLeg;
         const xTarget = cx + sinT * (rX + drape);
-        const zTarget = cosT * (rZ + drape);
+        const zTarget = cosT * (rZ + drape) + (cosT >= 0 ? frontQuadClear : -frontQuadClear);
 
         // Classic pro boxing shorts outer side-slit notch near bottom hem
         const slitMask =
           tLeg > 0.78 && outDot > 0.78
             ? Math.pow((outDot - 0.78) / 0.22, 1.4) * Math.pow((tLeg - 0.78) / 0.22, 1.3)
             : 0;
-        const yTarget = yBase + slitMask * 0.015 + cuffYOffset;
+        const yTarget = yBase + slitMask * 0.016 + cuffYOffset;
 
         const x = THREE.MathUtils.lerp(x0, xTarget, blendXZ);
         const z = THREE.MathUtils.lerp(z0, zTarget, blendXZ);
         const y = THREE.MathUtils.lerp(y0, yTarget, blendY);
 
-        pushVertex(x, y, z, u, uvV, legSide, false);
+        pushVertex(x, y, z, u, uvV, legSide, false, clothW);
       }
     }
 
@@ -1952,6 +2325,7 @@ export function buildSculptedHeadGeometry(traits: FacialTraits): THREE.BufferGeo
 export interface HairCapOptions {
   topThickness?: number;
   sideThickness?: number;
+  backThickness?: number;
   frontVMin?: number;
   templeVMin?: number;
   sideVMin?: number;
@@ -1965,7 +2339,7 @@ export interface HairCapOptions {
 /**
  * Custom anatomically fitted sculpted hair cap matching buildSculptedHeadGeometry,
  * adding realistic outward & crown thickness so human hair fully covers the top/sides/nape
- * without ever exposing bare cranium through the crown.
+ * without ever exposing bare cranium through the crown or occipital back.
  */
 export function buildSculptedHairCapGeometry(
   traits: FacialTraits,
@@ -1974,6 +2348,7 @@ export function buildSculptedHairCapGeometry(
   const {
     topThickness = 0.015,
     sideThickness = 0.011,
+    backThickness,
     frontVMin = 0.68,
     templeVMin = 0.61,
     sideVMin = 0.565,
@@ -1983,6 +2358,7 @@ export function buildSculptedHairCapGeometry(
     waveAmp = 0.0022,
     forHeadRoot = false,
   } = opts;
+  const resolvedBackThick = backThickness ?? sideThickness * 1.18;
 
   const uSegs = 44;
   const vSegs = 18;
@@ -1993,7 +2369,7 @@ export function buildSculptedHairCapGeometry(
 
   for (let iy = 0; iy <= vSegs; iy++) {
     const s = iy / vSegs; // 0 = hairline edge, 1 = crown apex
-    const edgeTaper = 0.16 + 0.84 * Math.min(1, s / 0.14);
+    const edgeTaper = 0.22 + 0.78 * Math.min(1, s / 0.14);
     const poleClosure = Math.pow(Math.max(0, 1 - s), 0.35);
 
     for (let ix = 0; ix <= uSegs; ix++) {
@@ -2032,14 +2408,16 @@ export function buildSculptedHairCapGeometry(
         waveAmp *
         Math.sin(s * Math.PI);
 
+      const horizThick =
+        cosA < 0 ? THREE.MathUtils.lerp(sideThickness, resolvedBackThick, Math.pow(-cosA, 0.9)) : sideThickness;
       const radialThick =
-        (0.002 + sideThickness * edgeTaper * (0.45 + 0.55 * t) + wave) * poleClosure;
+        (0.0026 + horizThick * edgeTaper * (0.48 + 0.52 * t) + wave) * poleClosure;
       hx += sinA * radialThick;
       hz += cosA * radialThick;
 
       const upBlend = Math.pow(Math.max(0, (v - 0.46) / 0.54), 0.72);
       const topThick =
-        0.0016 + (topThickness + crownLift) * upBlend * edgeTaper + wave * 0.4 * upBlend;
+        0.002 + (topThickness + crownLift) * upBlend * edgeTaper + wave * 0.4 * upBlend;
       hy += topThick;
 
       const px = forHeadRoot ? hx : hx / traits.headWidthScale;
@@ -2210,7 +2588,8 @@ function buildAnatomicalGloveGeometry(): THREE.BufferGeometry {
 }
 
 /**
- * Tapered sculpted curved hair strand geometry for lifelike layered moving hair locks
+ * Tapered sculpted curved hair strand geometry for lifelike layered moving hair locks.
+ * Under 'YXZ' rotation order, +bendZ arcs radially OUTWARD away from the skull surface.
  */
 export function buildHairLockGeometry(
   length: number,
@@ -2225,15 +2604,243 @@ export function buildHairLockGeometry(
     new THREE.Vector3(0, bendY - length * 0.48, bendZ * 0.85),
     new THREE.Vector3(0, bendY - length, bendZ + tipKickZ),
   ]);
-  const tube = new THREE.TubeGeometry(curve, 9, width, 6, false);
-  // Taper tip smoothly toward root and pointed feather end
+  const tube = new THREE.TubeGeometry(curve, 9, width * 0.72, 6, false);
   const pos = tube.attributes.position;
   for (let i = 0; i < pos.count; i++) {
     const z = pos.getZ(i);
     const y = pos.getY(i);
     const distNorm = Math.min(1, Math.hypot(y, z) / Math.max(0.01, length + Math.abs(bendZ)));
-    const taper = THREE.MathUtils.clamp(1.12 - distNorm * 0.96, 0.14, 1.12);
+    const taper = THREE.MathUtils.clamp(1.06 - distNorm * 0.92, 0.14, 1.06);
     pos.setX(i, pos.getX(i) * taper);
+  }
+  tube.computeVertexNormals();
+  return tube;
+}
+
+/**
+ * Lightweight feathered cambered hair-strand ribbon lock (UV mapped root v=1 -> tip v=0)
+ * paired with multi-filament hair alphaMap so styles display real individual hair strands (helai-helai)
+ * instead of thick solid sausage coils.
+ */
+function buildHairStrandRibbonGeometry(
+  length: number,
+  width: number,
+  bendZ: number,
+  bendY: number,
+  curlWaves = 0,
+  curlAmp = 0,
+  tipKickZ = 0,
+  sideTwist = 0,
+): THREE.BufferGeometry {
+  const vSegs = 9;
+  const uSegs = 3; // 4 verts across width for subtle V-camber 3D highlights
+  const pts: THREE.Vector3[] = [
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(sideTwist * 0.3, bendY * 0.35 - length * 0.14, bendZ * 0.45),
+    new THREE.Vector3(sideTwist * 0.7, bendY * 0.75 - length * 0.56, bendZ * 0.85),
+    new THREE.Vector3(sideTwist, bendY - length, bendZ + tipKickZ),
+  ];
+  const curve = new THREE.CatmullRomCurve3(pts);
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const s = iv / vSegs; // 0 = root (uv v=1), 1 = tip (uv v=0)
+    const center = curve.getPoint(s);
+    const tangent = curve.getTangent(s);
+
+    // Optional natural S-curl / ringlet wave along length
+    const curlEnv = Math.sin(s * Math.PI);
+    const curlX = curlWaves > 0 ? Math.sin(s * Math.PI * 2 * curlWaves) * curlAmp * curlEnv : 0;
+    const curlZ = curlWaves > 0 ? Math.cos(s * Math.PI * 2 * curlWaves) * curlAmp * 0.85 * curlEnv : 0;
+
+    // Gentle width taper near tip while preserving filament spread
+    const wScale = THREE.MathUtils.lerp(1.0, 0.62, Math.pow(s, 1.35));
+    const halfW = width * 0.5 * wScale;
+
+    // Outward tangent normal in YZ plane for camber
+    const nx = 0;
+    const ny = -tangent.z;
+    const nz = tangent.y;
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    const outY = ny / nLen;
+    const outZ = nz / nLen;
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const lateral = (u - 0.5) * 2; // -1..+1
+      const camber = (1 - Math.abs(lateral)) * width * 0.16 * (1 - s * 0.45);
+      positions.push(
+        center.x + curlX + lateral * halfW,
+        center.y + outY * camber,
+        center.z + curlZ + outZ * camber,
+      );
+      uvs.push(u, 1 - s);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      indices.push(a, b, d, a, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Feathered crown hair ribbon sweeping backward/sideways along the upper skull dome along local +Z.
+ */
+function buildCrownStrandRibbonGeometry(
+  length: number,
+  width: number,
+  archY = 0.011,
+  endDropY = -0.006,
+  curlWaves = 0,
+  curlAmp = 0,
+): THREE.BufferGeometry {
+  const vSegs = 8;
+  const uSegs = 3;
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0, archY, length * 0.36),
+    new THREE.Vector3(0, archY * 0.6, length * 0.72),
+    new THREE.Vector3(0, endDropY, length),
+  ]);
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const s = iv / vSegs;
+    const center = curve.getPoint(s);
+    const curlEnv = Math.sin(s * Math.PI);
+    const curlX = curlWaves > 0 ? Math.sin(s * Math.PI * 2 * curlWaves) * curlAmp * curlEnv : 0;
+    const curlY = curlWaves > 0 ? Math.cos(s * Math.PI * 2 * curlWaves) * curlAmp * 0.55 * curlEnv : 0;
+    const halfW = width * 0.5 * THREE.MathUtils.lerp(1.0, 0.68, Math.pow(s, 1.3));
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const lateral = (u - 0.5) * 2;
+      const camber = (1 - Math.abs(lateral)) * width * 0.14;
+      positions.push(center.x + curlX + lateral * halfW, center.y + curlY + camber, center.z);
+      uvs.push(u, 1 - s);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      indices.push(a, d, b, a, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Ultra-tiny 3D single-hair micro-strand geometry (root at origin, growing along -Y with +Z outward arc).
+ * Width is ~3mm tapering to a sub-millimeter needle tip, instanced 240-540x per boxer in one draw call.
+ */
+function buildMicroHairStrandGeometry(curly: boolean): THREE.BufferGeometry {
+  const length = curly ? 0.046 : 0.052;
+  const rootWidth = curly ? 0.0033 : 0.0028;
+  const vSegs = curly ? 5 : 4;
+  const uSegs = 2; // 3-vert crisp V-camber ridge across each slender hair strand
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0, -length * 0.28, 0.0042),
+    new THREE.Vector3(0, -length * 0.66, 0.0066),
+    new THREE.Vector3(0, -length, curly ? 0.0046 : 0.0038),
+  ]);
+
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const s = iv / vSegs;
+    const center = curve.getPoint(s);
+    const env = Math.sin(s * Math.PI);
+    const curlX = curly
+      ? Math.sin(s * Math.PI * 3.0) * 0.0028 * env
+      : Math.sin(s * Math.PI * 1.3) * 0.0006 * env;
+    const curlZ = curly ? Math.cos(s * Math.PI * 3.0) * 0.0024 * env : 0;
+    const halfW = rootWidth * 0.5 * THREE.MathUtils.lerp(1.0, 0.16, Math.pow(s, 1.05));
+
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const lateral = (u - 0.5) * 2;
+      const camber = (1 - Math.abs(lateral)) * rootWidth * 0.42 * (1 - s * 0.6);
+      positions.push(
+        center.x + curlX + lateral * halfW,
+        center.y,
+        center.z + curlZ + camber,
+      );
+      uvs.push(u, 1 - s);
+    }
+  }
+
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * (uSegs + 1) + iu;
+      const b = a + 1;
+      const c = (iv + 1) * (uSegs + 1) + iu;
+      const d = c + 1;
+      indices.push(a, b, d, a, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Arched top-of-head crown lock that sweeps smoothly across the upper skull dome
+ * along local +Z without ever dipping downward inside the cranium.
+ */
+export function buildCrownSweepGeometry(
+  length: number,
+  width: number,
+  archY = 0.016,
+  endDropY = -0.008,
+): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Vector3(0, archY, length * 0.36),
+    new THREE.Vector3(0, archY * 0.65, length * 0.72),
+    new THREE.Vector3(0, endDropY, length),
+  ]);
+  const tube = new THREE.TubeGeometry(curve, 8, width * 0.72, 6, false);
+  const pos = tube.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const tNorm = Math.min(1, Math.max(0, pos.getZ(i) / Math.max(0.01, length)));
+    const taper = THREE.MathUtils.clamp(1.06 - tNorm * 0.86, 0.2, 1.06);
+    pos.setX(i, pos.getX(i) * taper);
+    pos.setY(i, pos.getY(i) * (0.72 + 0.28 * taper));
   }
   tube.computeVertexNormals();
   return tube;
@@ -2298,6 +2905,9 @@ export function createBoxerRig(
   const hairTexSet = createHairTextures(appearance.hairColor, maxAnisotropy);
   trackTex(hairTexSet.map);
   trackTex(hairTexSet.bumpMap);
+  if (hairTexSet.alphaMap) {
+    trackTex(hairTexSet.alphaMap);
+  }
 
   const sideStripeW = appearance.trunksSideStripeWidth ?? 10;
   const shortsTexSet = createUnifiedShortsTextures(
@@ -2425,28 +3035,74 @@ export function createBoxerRig(
     subsurfaceColor: dermalSubsurface,
   });
 
-  // Fibrous stylized glossy hair strand material with anisotropic-feel sheen & crisp rim highlight
+  // Fibrous stylized hair strand material with rich color retention & subtle rim highlight
   const hairSheenColor = new THREE.Color(appearance.hairColor).lerp(
     new THREE.Color(0xfff1dc),
-    0.45,
+    0.22,
   );
+  const hairRimColor = hairSheenColor.clone().lerp(new THREE.Color(0xffffff), 0.18);
   const hairMat = trackMat(
     new THREE.MeshPhysicalMaterial({
       map: hairTexSet.map,
       bumpMap: hairTexSet.bumpMap,
       bumpScale: 0.012,
-      roughness: 0.46,
-      metalness: 0.05,
-      sheen: isSoftwareGl ? 0 : 0.48,
-      sheenRoughness: 0.36,
+      roughness: 0.54,
+      metalness: 0.02,
+      sheen: isSoftwareGl ? 0 : 0.34,
+      sheenRoughness: 0.42,
       sheenColor: hairSheenColor,
     }),
   );
   applyStylizedPbrShader(hairMat, {
     kind: 'hair',
-    rimStrength: isSoftwareGl ? 0.2 : 0.46,
-    rimPower: 2.85,
-    rimColor: hairSheenColor.clone().lerp(new THREE.Color(0xffffff), 0.35),
+    rimStrength: isSoftwareGl ? 0.12 : 0.28,
+    rimPower: 3.1,
+    rimColor: hairRimColor,
+  });
+
+  // Feathered multi-wisp strand material (18 crisp wisps with zero subpixel stippling)
+  const hairStrandMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      map: hairTexSet.map,
+      bumpMap: hairTexSet.bumpMap,
+      bumpScale: 0.014,
+      alphaMap: hairTexSet.alphaMap,
+      alphaTest: 0.23,
+      side: THREE.DoubleSide,
+      roughness: 0.5,
+      metalness: 0.02,
+      sheen: isSoftwareGl ? 0 : 0.36,
+      sheenRoughness: 0.4,
+      sheenColor: hairSheenColor,
+    }),
+  );
+  applyStylizedPbrShader(hairStrandMat, {
+    kind: 'hair',
+    rimStrength: isSoftwareGl ? 0.14 : 0.3,
+    rimPower: 3.05,
+    rimColor: hairRimColor,
+  });
+
+  // Instanced 3D micro-hair strand material with GPU vertex spring physics (hundreds of tiny hairs per boxer)
+  const hairMicroMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      map: hairTexSet.map,
+      bumpMap: hairTexSet.bumpMap,
+      bumpScale: 0.012,
+      side: THREE.DoubleSide,
+      roughness: 0.58,
+      metalness: 0.0,
+      sheen: isSoftwareGl ? 0 : 0.28,
+      sheenRoughness: 0.46,
+      sheenColor: hairSheenColor,
+    }),
+  );
+  applyStylizedPbrShader(hairMicroMat, {
+    kind: 'hair',
+    rimStrength: isSoftwareGl ? 0.08 : 0.2,
+    rimPower: 3.25,
+    rimColor: hairRimColor,
+    enableMicroHairPhysics: true,
   });
 
   // Satin twill boxing shorts fabric with sheen highlight, crisp drape bump folds & edge rim
@@ -2649,11 +3305,13 @@ export function createBoxerRig(
 
   const waistThickForAccessories = 1 + buildRatio * 0.34;
   if (!appearance.trunksWaistbandPatch) {
-    const cordGeo = trackGeo(new THREE.CylinderGeometry(0.004, 0.004, 0.12, 6));
+    // Subtle flat tucked drawstring tie loops resting flush on the waistband front (zero bulky clipping sticks)
+    const cordGeo = trackGeo(new THREE.CylinderGeometry(0.0024, 0.002, 0.032, 6));
     for (const s of [-1, 1]) {
       const cord = new THREE.Mesh(cordGeo, trimMat);
-      cord.position.set(s * 0.012, 0.055, 0.119 * waistThickForAccessories);
-      cord.rotation.z = s * 0.06;
+      cord.position.set(s * 0.008, 0.114, 0.123 * waistThickForAccessories);
+      cord.scale.set(1.1, 1, 0.55);
+      cord.rotation.set(-0.08, 0, s * 0.24);
       pelvis.add(cord);
     }
   }
@@ -2920,11 +3578,15 @@ export function createBoxerRig(
     flexScale: number,
     phaseOffset: number,
     castShadow = true,
+    isCrown = false,
+    inwardClamp = 0.034,
+    mat: THREE.Material = hairStrandMat,
   ) => {
     const strandPivot = new THREE.Group();
+    strandPivot.rotation.order = 'YXZ';
     strandPivot.position.set(px, py, pz);
     strandPivot.rotation.set(rx, ry, rz);
-    const mesh = new THREE.Mesh(geo, hairMat);
+    const mesh = new THREE.Mesh(geo, mat);
     mesh.castShadow = castShadow;
     strandPivot.add(mesh);
     hairPivot.add(strandPivot);
@@ -2935,6 +3597,8 @@ export function createBoxerRig(
       baseRotZ: rz,
       flexScale,
       phaseOffset,
+      isCrown,
+      inwardClamp,
     });
   };
 
@@ -2951,7 +3615,10 @@ export function createBoxerRig(
 
   const fadeSideMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: new THREE.Color(appearance.skinColor).lerp(new THREE.Color(appearance.hairColor), 0.62),
+      color: new THREE.Color(appearance.skinColor).lerp(new THREE.Color(appearance.hairColor), 0.88),
+      map: hairTexSet.map,
+      bumpMap: hairTexSet.bumpMap,
+      bumpScale: 0.006,
       roughness: 0.72,
     }),
   );
@@ -2962,14 +3629,14 @@ export function createBoxerRig(
     }
     case 'buzz': {
       addCrownCap({
-        topThickness: 0.0068,
-        sideThickness: 0.0052,
+        topThickness: 0.0045,
+        sideThickness: 0.0038,
         frontVMin: 0.68,
         templeVMin: 0.61,
         sideVMin: 0.56,
         backVMin: 0.34,
         waves: 20,
-        waveAmp: 0.0008,
+        waveAmp: 0.0006,
       });
       break;
     }
@@ -2978,59 +3645,76 @@ export function createBoxerRig(
       const isSlick = appearance.hairStyle === 'slick';
       addCrownCap(
         {
-          topThickness: 0.005,
-          sideThickness: 0.0042,
+          topThickness: 0.0038,
+          sideThickness: 0.0034,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: isSlick ? 0.0185 : 0.0182,
-        sideThickness: isSlick ? 0.0135 : 0.0128,
+        topThickness: isSlick ? 0.0092 : 0.0095,
+        sideThickness: isSlick ? 0.0068 : 0.0065,
         frontVMin: 0.69,
         templeVMin: 0.655,
         sideVMin: 0.67,
         backVMin: isSlick ? 0.42 : 0.52,
-        crownLift: isSlick ? 0.003 : 0.0055,
+        crownLift: isSlick ? 0.0018 : 0.0028,
         waves: isSlick ? 12 : 18,
-        waveAmp: 0.0028,
+        waveAmp: 0.0016,
       });
       const lockGeoFront = trackGeo(
-        buildHairLockGeometry(isSlick ? 0.072 : 0.06, 0.0185, isSlick ? -0.04 : 0.028, 0.017),
+        buildHairStrandRibbonGeometry(isSlick ? 0.068 : 0.056, 0.017, isSlick ? 0.016 : 0.02, 0.012),
       );
       const lockGeoCrown = trackGeo(
-        buildHairLockGeometry(0.08, 0.0205, isSlick ? -0.044 : -0.024, 0.017),
+        buildCrownStrandRibbonGeometry(0.078, 0.018, isSlick ? 0.01 : 0.013, isSlick ? -0.008 : -0.004),
       );
-      const frontOffsets = [-0.052, -0.035, -0.018, 0.0, 0.018, 0.036, 0.052];
+      const frontOffsets = [-0.052, -0.039, -0.026, -0.013, 0.0, 0.013, 0.026, 0.039, 0.052];
       frontOffsets.forEach((lx, idx) => {
-        const baseRotY = lx * 2.1 + (isSlick ? 0.16 : idx % 2 === 0 ? 0.06 : -0.06);
-        const baseRotX = isSlick ? -0.62 : 0.08;
-        const baseRotZ = lx * -1.1;
-        addHairStrand(
-          lockGeoFront,
-          lx,
-          0.056 + (idx % 2) * 0.004,
-          0.064 - Math.abs(lx) * 0.32,
-          baseRotX,
-          baseRotY,
-          baseRotZ,
-          1.15 + (idx % 3) * 0.16,
-          idx * 0.65,
-        );
+        const baseRotY = lx * 2.1 + (isSlick ? Math.PI + 0.14 : idx % 2 === 0 ? 0.08 : -0.08);
+        const baseRotX = isSlick ? -0.14 : -0.05;
+        const baseRotZ = lx * -0.9;
+        if (isSlick) {
+          addHairStrand(
+            lockGeoCrown,
+            lx * 0.85,
+            0.073 + (idx % 2) * 0.003,
+            0.048 - Math.abs(lx) * 0.28,
+            -0.06,
+            Math.PI + lx * 0.9,
+            0,
+            1.05,
+            idx * 0.55,
+            true,
+            true,
+          );
+        } else {
+          addHairStrand(
+            lockGeoFront,
+            lx,
+            0.056 + (idx % 2) * 0.003,
+            0.067 - Math.abs(lx) * 0.32,
+            baseRotX,
+            baseRotY,
+            baseRotZ,
+            1.25 + (idx % 3) * 0.14,
+            idx * 0.55,
+          );
+        }
       });
       const crownSpecs = [
-        { x: -0.036, y: 0.074, z: 0.028, ry: -0.2 },
-        { x: 0.0, y: 0.082, z: 0.032, ry: 0.05 },
-        { x: 0.036, y: 0.074, z: 0.028, ry: 0.2 },
-        { x: -0.03, y: 0.074, z: -0.018, ry: -0.28 },
-        { x: 0.0, y: 0.08, z: -0.022, ry: 0.0 },
-        { x: 0.03, y: 0.074, z: -0.018, ry: 0.28 },
+        { x: -0.04, y: 0.075, z: 0.03, ry: Math.PI - 0.18 },
+        { x: -0.015, y: 0.081, z: 0.034, ry: Math.PI - 0.04 },
+        { x: 0.015, y: 0.081, z: 0.034, ry: Math.PI + 0.06 },
+        { x: 0.04, y: 0.075, z: 0.03, ry: Math.PI + 0.18 },
+        { x: -0.032, y: 0.076, z: -0.014, ry: Math.PI - 0.24 },
+        { x: 0.0, y: 0.08, z: -0.018, ry: Math.PI },
+        { x: 0.032, y: 0.076, z: -0.014, ry: Math.PI + 0.24 },
       ];
       crownSpecs.forEach((sp, idx) => {
         addHairStrand(
@@ -3038,12 +3722,13 @@ export function createBoxerRig(
           sp.x,
           sp.y,
           sp.z,
-          isSlick ? -0.66 : -0.26,
+          isSlick ? -0.04 : -0.1,
           sp.ry,
           0,
-          0.9 + idx * 0.08,
-          idx * 0.85,
+          0.95 + idx * 0.06,
+          idx * 0.72,
           false,
+          true,
         );
       });
       break;
@@ -3051,42 +3736,44 @@ export function createBoxerRig(
     case 'mohawk': {
       addCrownCap(
         {
-          topThickness: 0.0055,
-          sideThickness: 0.0042,
+          topThickness: 0.0042,
+          sideThickness: 0.0034,
           frontVMin: 0.69,
           templeVMin: 0.62,
           sideVMin: 0.56,
           backVMin: 0.36,
           waves: 16,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.012,
-        sideThickness: 0.006,
+        topThickness: 0.0078,
+        sideThickness: 0.0048,
         frontVMin: 0.72,
         templeVMin: 0.78,
         sideVMin: 0.82,
         backVMin: 0.46,
-        crownLift: 0.006,
+        crownLift: 0.003,
         waves: 10,
-        waveAmp: 0.002,
+        waveAmp: 0.0014,
       });
-      const tuftGeo = trackGeo(buildHairLockGeometry(0.062, 0.023, 0.014, 0.052, 0.008));
-      for (let i = 0; i < 10; i++) {
-        const t = i / 9;
+      const tuftGeo = trackGeo(buildHairStrandRibbonGeometry(0.056, 0.022, 0.014, 0.044, 0.8, 0.002));
+      for (let i = 0; i < 14; i++) {
+        const t = i / 13;
         addHairStrand(
           tuftGeo,
-          0,
-          0.056 + Math.sin(t * Math.PI) * 0.024,
+          (i % 2 === 0 ? -1 : 1) * 0.005,
+          0.056 + Math.sin(t * Math.PI) * 0.022,
           0.066 - t * 0.16,
           -0.24 - t * 0.68,
+          (i % 2 === 0 ? -1 : 1) * 0.12,
           0,
-          0,
-          1.2,
-          i * 0.4,
+          1.25,
+          i * 0.36,
+          true,
+          true,
         );
       }
       break;
@@ -3094,540 +3781,767 @@ export function createBoxerRig(
     case 'high_top': {
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
+          topThickness: 0.0042,
+          sideThickness: 0.0036,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0006,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.018,
-        sideThickness: 0.013,
+        topThickness: 0.0095,
+        sideThickness: 0.007,
         frontVMin: 0.7,
         templeVMin: 0.68,
         sideVMin: 0.68,
         backVMin: 0.5,
         waves: 16,
-        waveAmp: 0.0025,
+        waveAmp: 0.0018,
       });
       const topBoxGeo = trackGeo(
         new THREE.LatheGeometry(
           [
-            new THREE.Vector2(0.001, -0.038),
-            new THREE.Vector2(0.075, -0.038),
-            new THREE.Vector2(0.079, 0.031),
-            new THREE.Vector2(0.074, 0.037),
-            new THREE.Vector2(0.001, 0.038),
+            new THREE.Vector2(0.001, -0.026),
+            new THREE.Vector2(0.07, -0.026),
+            new THREE.Vector2(0.072, 0.022),
+            new THREE.Vector2(0.066, 0.027),
+            new THREE.Vector2(0.001, 0.028),
           ],
           22,
         ),
       );
       const topBox = new THREE.Mesh(topBoxGeo, hairMat);
-      topBox.position.set(0, 0.088, -0.004);
-      topBox.scale.set(0.98, 1.0, 1.15);
+      topBox.position.set(0, 0.082, -0.004);
+      topBox.scale.set(0.96, 1.0, 1.12);
       topBox.castShadow = true;
       hairPivot.add(topBox);
-      const puffGeo = trackGeo(new THREE.SphereGeometry(0.027, 10, 8));
-      for (let i = 0; i < 10; i++) {
-        const a = (i / 10) * Math.PI * 2;
+      const coilyStrandGeo = trackGeo(buildHairStrandRibbonGeometry(0.044, 0.022, 0.012, 0.026, 2.4, 0.004));
+      for (let i = 0; i < 16; i++) {
+        const a = (i / 16) * Math.PI * 2;
         addHairStrand(
-          puffGeo,
-          Math.cos(a) * 0.044,
-          0.118,
-          Math.sin(a) * 0.05 - 0.004,
+          coilyStrandGeo,
+          Math.cos(a) * 0.056,
+          0.104 + (i % 2) * 0.004,
+          Math.sin(a) * 0.062 - 0.004,
+          -0.22,
+          a,
           0,
-          0,
-          0,
-          0.32,
-          i * 0.7,
+          0.95,
+          i * 0.5,
           false,
+          true,
         );
       }
-      addHairStrand(puffGeo, 0, 0.122, 0.0, 0, 0, 0, 0.25, 0.1, false);
       break;
     }
     case 'dreadlocks': {
       addCrownCap({
-        topThickness: 0.016,
-        sideThickness: 0.012,
-        frontVMin: 0.67,
-        templeVMin: 0.6,
-        sideVMin: 0.56,
-        backVMin: 0.34,
+        topThickness: 0.0095,
+        sideThickness: 0.0075,
+        backThickness: 0.011,
+        frontVMin: 0.66,
+        templeVMin: 0.58,
+        sideVMin: 0.53,
+        backVMin: 0.27,
         waves: 16,
-        waveAmp: 0.0032,
+        waveAmp: 0.0022,
       });
-      const crownDreadGeo = trackGeo(buildHairLockGeometry(0.088, 0.0145, -0.026, 0.014, -0.004));
-      for (let i = 0; i < 8; i++) {
-        const ang = (i / 8) * Math.PI * 2;
+      const crownDreadGeo = trackGeo(buildHairLockGeometry(0.09, 0.009, 0.032, 0.012, 0.005));
+      for (let i = 0; i < 14; i++) {
+        const ang = (i / 14) * Math.PI * 2;
         addHairStrand(
           crownDreadGeo,
-          Math.sin(ang) * 0.034,
-          0.084,
-          Math.cos(ang) * 0.038 - 0.004,
-          0.14,
+          Math.sin(ang) * 0.038,
+          0.08,
+          Math.cos(ang) * 0.044 - 0.004,
+          -0.2,
           ang,
           0,
-          1.15,
-          i * 0.55,
+          1.25,
+          i * 0.5,
+          true,
+          false,
+          0.02,
+          hairMat,
         );
       }
-      const dreadGeo = trackGeo(buildHairLockGeometry(0.172, 0.0145, -0.038, 0.012, -0.006));
-      const dreadCount = 18;
+      const dreadGeo = trackGeo(buildHairLockGeometry(0.17, 0.0095, 0.036, 0.008, 0.007));
+      const dreadCount = 26;
       for (let i = 0; i < dreadCount; i++) {
         const angle = (i / dreadCount) * Math.PI * 2;
-        const px = Math.sin(angle) * 0.072;
-        const pz = Math.cos(angle) * 0.08 - 0.006;
-        const py = 0.058 + (i % 2) * 0.01;
+        const px = Math.sin(angle) * 0.081;
+        const pz = Math.cos(angle) * 0.092 - 0.004;
+        const py = 0.054 + (i % 2) * 0.009;
         const rotY =
-          angle + (Math.abs(px) < 0.035 && pz > 0.04 ? (i % 2 === 0 ? 0.55 : -0.55) : 0);
-        addHairStrand(dreadGeo, px, py, pz, 0.24, rotY, 0, 1.55 + (i % 3) * 0.16, i * 0.45);
+          angle + (Math.abs(px) < 0.035 && pz > 0.04 ? (i % 2 === 0 ? 0.52 : -0.52) : 0);
+        addHairStrand(
+          dreadGeo,
+          px,
+          py,
+          pz,
+          -0.14,
+          rotY,
+          0,
+          1.55 + (i % 3) * 0.14,
+          i * 0.42,
+          true,
+          false,
+          0.025,
+          hairMat,
+        );
       }
       break;
     }
     case 'cornrows': {
       addCrownCap(
         {
-          topThickness: 0.005,
-          sideThickness: 0.0042,
+          topThickness: 0.0038,
+          sideThickness: 0.0034,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0006,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.011,
-        sideThickness: 0.009,
+        topThickness: 0.008,
+        sideThickness: 0.0065,
+        backThickness: 0.009,
         frontVMin: 0.68,
-        templeVMin: 0.63,
-        sideVMin: 0.6,
-        backVMin: 0.36,
+        templeVMin: 0.62,
+        sideVMin: 0.58,
+        backVMin: 0.28,
         waves: 14,
-        waveAmp: 0.0022,
+        waveAmp: 0.0018,
       });
-      const rowGeo = trackGeo(new THREE.CapsuleGeometry(0.0125, 0.145, 6, 10));
-      const xs = [-0.058, -0.038, -0.019, 0, 0.019, 0.038, 0.058];
+      const rowGeo = trackGeo(buildCrownSweepGeometry(0.148, 0.0095, 0.024, -0.022));
+      const xs = [-0.056, -0.038, -0.019, 0, 0.019, 0.038, 0.056];
       xs.forEach((rx, idx) => {
         const row = new THREE.Mesh(rowGeo, hairMat);
-        row.position.set(rx, 0.068 - Math.abs(rx) * 0.26, -0.008);
-        row.rotation.set(Math.PI / 2 - 0.15, 0, rx * -2.0);
+        row.position.set(rx * 0.85, 0.058 - Math.abs(rx) * 0.24, 0.064 - Math.abs(rx) * 0.35);
+        row.rotation.set(0.06, Math.PI + rx * 0.8, 0);
         row.castShadow = true;
         hairPivot.add(row);
-        const tailGeo = trackGeo(buildHairLockGeometry(0.078, 0.0115, -0.026, 0));
-        addHairStrand(tailGeo, rx * 0.86, 0.014, -0.088, 0.3, Math.PI, 0, 1.3, idx * 0.55);
+        const tailGeo = trackGeo(buildHairStrandRibbonGeometry(0.086, 0.017, 0.024, 0, 0.8, 0.002, 0.005));
+        addHairStrand(
+          tailGeo,
+          rx * 0.92,
+          0.012,
+          -0.092 + Math.abs(rx) * 0.2,
+          -0.16,
+          Math.PI + rx * 1.4,
+          0,
+          1.4,
+          idx * 0.55,
+          true,
+          false,
+          0.02,
+        );
       });
       break;
     }
     case 'afro': {
       addCrownCap({
-        topThickness: 0.034,
-        sideThickness: 0.03,
+        topThickness: 0.014,
+        sideThickness: 0.012,
+        backThickness: 0.013,
         frontVMin: 0.65,
         templeVMin: 0.56,
         sideVMin: 0.5,
-        backVMin: 0.3,
-        crownLift: 0.012,
-        waves: 16,
-        waveAmp: 0.0045,
+        backVMin: 0.28,
+        crownLift: 0.005,
+        waves: 18,
+        waveAmp: 0.0032,
       });
-      const afroGeo = trackGeo(new THREE.SphereGeometry(0.142, 24, 18));
+      const afroGeo = trackGeo(new THREE.SphereGeometry(0.118, 22, 16));
       const afro = new THREE.Mesh(afroGeo, hairMat);
-      afro.position.set(0, 0.044, -0.012);
-      afro.scale.set(1.04, 1.02, 1.09);
+      afro.position.set(0, 0.036, -0.012);
+      afro.scale.set(1.03, 1.0, 1.07);
       afro.castShadow = true;
       hairPivot.add(afro);
-      const puffGeo = trackGeo(new THREE.SphereGeometry(0.048, 12, 10));
-      const puffPts = [
-        [-0.086, 0.076, 0.022],
-        [0.086, 0.076, 0.022],
-        [0, 0.12, 0.02],
-        [-0.048, 0.106, 0.052],
-        [0.048, 0.106, 0.052],
-        [-0.062, 0.092, -0.068],
-        [0.062, 0.092, -0.068],
-        [0, 0.108, -0.058],
-        [0, 0.054, -0.106],
-      ];
-      puffPts.forEach(([x, y, z], idx) => {
-        addHairStrand(puffGeo, x, y, z, 0, 0, 0, 0.5, idx * 0.7, false);
-      });
+      const coilWispGeo = trackGeo(buildHairStrandRibbonGeometry(0.048, 0.026, 0.016, 0.024, 2.5, 0.0045));
+      for (let i = 0; i < 20; i++) {
+        const ang = (i / 20) * Math.PI * 2;
+        const row = i % 2 === 0 ? 0.088 : 0.056;
+        const r = i % 2 === 0 ? 0.072 : 0.098;
+        addHairStrand(
+          coilWispGeo,
+          Math.sin(ang) * r,
+          row,
+          Math.cos(ang) * r - 0.012,
+          -0.32,
+          ang,
+          0,
+          0.95,
+          i * 0.5,
+          false,
+          true,
+        );
+      }
       break;
     }
     case 'pompadour': {
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
+          topThickness: 0.004,
+          sideThickness: 0.0034,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.0175,
-        sideThickness: 0.0135,
+        topThickness: 0.0095,
+        sideThickness: 0.0068,
         frontVMin: 0.69,
         templeVMin: 0.64,
         sideVMin: 0.63,
-        backVMin: 0.42,
-        crownLift: 0.004,
-        waves: 12,
-        waveAmp: 0.0024,
+        backVMin: 0.4,
+        crownLift: 0.0022,
+        waves: 14,
+        waveAmp: 0.0018,
       });
-      const pompCrestGeo = trackGeo(new THREE.CapsuleGeometry(0.044, 0.084, 8, 14));
-      const pomp = new THREE.Mesh(pompCrestGeo, hairMat);
-      pomp.position.set(0, 0.082, 0.018);
-      pomp.rotation.set(Math.PI / 2 - 0.32, 0, 0);
-      pomp.scale.set(1.08, 1.0, 1.24);
+      const pompCoreGeo = trackGeo(new THREE.CapsuleGeometry(0.028, 0.078, 8, 12));
+      const pomp = new THREE.Mesh(pompCoreGeo, hairMat);
+      pomp.position.set(0, 0.075, 0.016);
+      pomp.rotation.set(Math.PI / 2 - 0.3, 0, 0);
+      pomp.scale.set(1.18, 1.0, 0.88);
       pomp.castShadow = true;
       hairPivot.add(pomp);
-      const waveLockGeo = trackGeo(buildHairLockGeometry(0.068, 0.018, -0.04, 0.022));
-      [-0.036, -0.016, 0.008, 0.034].forEach((lx, idx) => {
-        addHairStrand(waveLockGeo, lx, 0.08, 0.052, -0.46, lx * 1.7, 0, 1.05, idx * 0.6);
+      const waveLockGeo = trackGeo(buildCrownStrandRibbonGeometry(0.082, 0.026, 0.022, -0.005, 0.8, 0.002));
+      [-0.044, -0.026, -0.009, 0.009, 0.026, 0.044].forEach((lx, idx) => {
+        addHairStrand(
+          waveLockGeo,
+          lx,
+          0.078 + (1 - Math.abs(lx) * 10) * 0.006,
+          0.058 - Math.abs(lx) * 0.25,
+          -0.08,
+          Math.PI + lx * 1.3,
+          0,
+          1.1,
+          idx * 0.48,
+          true,
+          true,
+        );
       });
       break;
     }
     case 'curly_top': {
+      // Sleek close-cropped faded sides & fuller textured curly top locks across forehead and temples
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
-          frontVMin: 0.68,
-          templeVMin: 0.61,
+          topThickness: 0.0038,
+          sideThickness: 0.0032,
+          frontVMin: 0.72,
+          templeVMin: 0.645,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.0165,
-        sideThickness: 0.013,
-        frontVMin: 0.69,
-        templeVMin: 0.66,
-        sideVMin: 0.66,
-        backVMin: 0.48,
-        waves: 16,
-        waveAmp: 0.0036,
+        topThickness: 0.0092,
+        sideThickness: 0.0068,
+        backThickness: 0.0078,
+        frontVMin: 0.67,
+        templeVMin: 0.63,
+        sideVMin: 0.625,
+        backVMin: 0.44,
+        crownLift: 0.0022,
+        waves: 18,
+        waveAmp: 0.0022,
       });
-      const curlGeo = trackGeo(new THREE.SphereGeometry(0.029, 10, 8));
-      const curls = [
-        [-0.05, 0.06, 0.052],
-        [-0.02, 0.072, 0.062],
-        [0.02, 0.072, 0.062],
-        [0.05, 0.06, 0.052],
-        [-0.056, 0.074, 0.012],
-        [-0.022, 0.088, 0.022],
-        [0.022, 0.088, 0.022],
-        [0.056, 0.074, 0.012],
-        [0.0, 0.092, -0.002],
-        [-0.048, 0.074, -0.03],
-        [0.0, 0.084, -0.038],
-        [0.048, 0.074, -0.03],
-        [-0.034, 0.064, -0.066],
-        [0.034, 0.064, -0.066],
-        [0.0, 0.068, -0.072],
-      ];
-      curls.forEach(([x, y, z], idx) => {
-        addHairStrand(curlGeo, x, y, z, 0, 0, 0, 0.88, idx * 0.5);
+
+      const curlFrontGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.056, 0.017, 0.016, 0.01, 2.2, 0.0038, 0.004),
+      );
+      const curlCrownGeo = trackGeo(
+        buildCrownStrandRibbonGeometry(0.068, 0.018, 0.012, -0.007, 2.1, 0.004),
+      );
+      const curlBackGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.062, 0.016, 0.018, 0.008, 2.0, 0.0036),
+      );
+
+      // Textured curly fringe locks framing full forehead & temples naturally
+      [
+        { x: -0.062, y: 0.052, z: 0.044, rx: -0.04, ry: -0.78, rz: 0.06 },
+        { x: -0.044, y: 0.059, z: 0.058, rx: -0.05, ry: -0.46, rz: 0.06 },
+        { x: -0.022, y: 0.064, z: 0.066, rx: -0.04, ry: -0.2, rz: -0.05 },
+        { x: 0.0, y: 0.066, z: 0.068, rx: -0.04, ry: 0.06, rz: 0.06 },
+        { x: 0.022, y: 0.064, z: 0.066, rx: -0.04, ry: 0.24, rz: -0.06 },
+        { x: 0.044, y: 0.059, z: 0.058, rx: -0.05, ry: 0.46, rz: -0.06 },
+        { x: 0.062, y: 0.052, z: 0.044, rx: -0.04, ry: 0.78, rz: -0.06 },
+      ].forEach((cf, idx) => {
+        addHairStrand(curlFrontGeo, cf.x, cf.y, cf.z, cf.rx, cf.ry, cf.rz, 1.38, idx * 0.48);
+      });
+
+      // Multi-layered slender curly crown locks arcing naturally across top skull
+      [
+        { x: -0.046, y: 0.068, z: 0.038, ry: Math.PI - 0.52 },
+        { x: -0.024, y: 0.075, z: 0.042, ry: Math.PI - 0.22 },
+        { x: 0.0, y: 0.078, z: 0.044, ry: Math.PI + 0.06 },
+        { x: 0.024, y: 0.075, z: 0.042, ry: Math.PI + 0.26 },
+        { x: 0.046, y: 0.068, z: 0.038, ry: Math.PI + 0.54 },
+        { x: -0.044, y: 0.073, z: 0.004, ry: Math.PI - 0.38 },
+        { x: -0.018, y: 0.08, z: 0.006, ry: Math.PI - 0.12 },
+        { x: 0.016, y: 0.08, z: 0.006, ry: Math.PI + 0.14 },
+        { x: 0.044, y: 0.073, z: 0.004, ry: Math.PI + 0.42 },
+        { x: -0.034, y: 0.074, z: -0.028, ry: Math.PI - 0.24 },
+        { x: 0.0, y: 0.078, z: -0.03, ry: Math.PI + 0.05 },
+        { x: 0.034, y: 0.074, z: -0.028, ry: Math.PI + 0.24 },
+      ].forEach((cc, idx) => {
+        addHairStrand(
+          curlCrownGeo,
+          cc.x,
+          cc.y,
+          cc.z,
+          -0.06,
+          cc.ry,
+          (idx % 2 === 0 ? 1 : -1) * 0.12,
+          1.22,
+          idx * 0.42,
+          true,
+          true,
+        );
+      });
+
+      // Back crown curls anchored outside occipital surface so curls are clearly visible behind head
+      [-0.85, -0.42, 0, 0.42, 0.85].forEach((off, idx) => {
+        const ang = Math.PI + off;
+        addHairStrand(
+          curlBackGeo,
+          Math.sin(ang) * 0.082,
+          0.042 + (idx % 2) * 0.005,
+          Math.cos(ang) * 0.112 - 0.004,
+          -0.2,
+          ang,
+          0,
+          1.38,
+          idx * 0.5,
+          true,
+          false,
+          0.022,
+        );
       });
       break;
     }
     case 'spiky': {
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
-          frontVMin: 0.68,
-          templeVMin: 0.61,
+          topThickness: 0.0038,
+          sideThickness: 0.0033,
+          frontVMin: 0.72,
+          templeVMin: 0.645,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.016,
-        sideThickness: 0.0125,
-        frontVMin: 0.68,
-        templeVMin: 0.64,
-        sideVMin: 0.63,
-        backVMin: 0.42,
+        topThickness: 0.0088,
+        sideThickness: 0.0064,
+        frontVMin: 0.675,
+        templeVMin: 0.635,
+        sideVMin: 0.625,
+        backVMin: 0.4,
         waves: 16,
-        waveAmp: 0.0028,
+        waveAmp: 0.0018,
       });
-      const spikeLockGeo = trackGeo(buildHairLockGeometry(0.058, 0.0165, 0.018, 0.048));
+      const spikeLockGeo = trackGeo(buildHairStrandRibbonGeometry(0.056, 0.016, 0.015, 0.044));
       const spikes = [
-        { x: 0, y: 0.068, z: 0.056, rx: -0.18, rz: 0 },
-        { x: -0.034, y: 0.064, z: 0.048, rx: -0.14, rz: 0.34 },
-        { x: 0.034, y: 0.064, z: 0.048, rx: -0.14, rz: -0.34 },
-        { x: -0.052, y: 0.068, z: 0.012, rx: -0.28, rz: 0.48 },
-        { x: -0.02, y: 0.082, z: 0.022, rx: -0.28, rz: 0.16 },
-        { x: 0.02, y: 0.082, z: 0.022, rx: -0.28, rz: -0.16 },
-        { x: 0.052, y: 0.068, z: 0.012, rx: -0.28, rz: -0.48 },
-        { x: 0, y: 0.086, z: -0.008, rx: -0.38, rz: 0 },
-        { x: -0.04, y: 0.072, z: -0.032, rx: -0.55, rz: 0.34 },
-        { x: 0.04, y: 0.072, z: -0.032, rx: -0.55, rz: -0.34 },
-        { x: 0, y: 0.072, z: -0.058, rx: -0.68, rz: 0 },
+        { x: 0, y: 0.064, z: 0.055, rx: -0.18, rz: 0 },
+        { x: -0.024, y: 0.062, z: 0.052, rx: -0.15, rz: 0.22 },
+        { x: 0.024, y: 0.062, z: 0.052, rx: -0.15, rz: -0.22 },
+        { x: -0.044, y: 0.058, z: 0.044, rx: -0.14, rz: 0.42 },
+        { x: 0.044, y: 0.058, z: 0.044, rx: -0.14, rz: -0.42 },
+        { x: -0.052, y: 0.064, z: 0.012, rx: -0.28, rz: 0.48 },
+        { x: -0.022, y: 0.075, z: 0.022, rx: -0.28, rz: 0.16 },
+        { x: 0.022, y: 0.075, z: 0.022, rx: -0.28, rz: -0.16 },
+        { x: 0.052, y: 0.064, z: 0.012, rx: -0.28, rz: -0.48 },
+        { x: 0, y: 0.079, z: -0.008, rx: -0.38, rz: 0 },
+        { x: -0.038, y: 0.068, z: -0.032, rx: -0.55, rz: 0.34 },
+        { x: 0.038, y: 0.068, z: -0.032, rx: -0.55, rz: -0.34 },
+        { x: 0, y: 0.068, z: -0.056, rx: -0.68, rz: 0 },
       ];
       spikes.forEach((sp, idx) => {
-        addHairStrand(spikeLockGeo, sp.x, sp.y, sp.z, sp.rx, 0, sp.rz, 0.9, idx * 0.4);
+        addHairStrand(spikeLockGeo, sp.x, sp.y, sp.z, sp.rx, 0, sp.rz, 1.15, idx * 0.36, true, true);
       });
       break;
     }
     case 'side_part': {
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
+          topThickness: 0.004,
+          sideThickness: 0.0035,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.0195,
-        sideThickness: 0.014,
+        topThickness: 0.01,
+        sideThickness: 0.0072,
         frontVMin: 0.675,
         templeVMin: 0.625,
         sideVMin: 0.59,
-        backVMin: 0.37,
-        crownLift: 0.006,
+        backVMin: 0.35,
+        crownLift: 0.0025,
         waves: 16,
-        waveAmp: 0.0028,
+        waveAmp: 0.0018,
       });
-      const sideLockGeo = trackGeo(buildHairLockGeometry(0.072, 0.0195, 0.028, 0.02));
-      [-0.052, -0.032, -0.012, 0.01, 0.03, 0.05].forEach((lx, idx) => {
+      const sideLockGeo = trackGeo(buildHairStrandRibbonGeometry(0.068, 0.025, 0.022, 0.014));
+      [-0.052, -0.036, -0.02, -0.004, 0.014, 0.032, 0.05].forEach((lx, idx) => {
         addHairStrand(
           sideLockGeo,
           lx,
-          0.06 + (idx % 2) * 0.005,
-          0.06 - Math.abs(lx) * 0.24,
-          0.14,
+          0.058 + (idx % 2) * 0.004,
+          0.064 - Math.abs(lx) * 0.24,
+          -0.06,
           0.54 + lx * 1.15,
-          -0.38,
-          1.15,
-          idx * 0.5,
+          -0.36,
+          1.25,
+          idx * 0.45,
         );
       });
-      const crownPartGeo = trackGeo(buildHairLockGeometry(0.076, 0.0205, -0.024, 0.015));
-      [-0.036, -0.012, 0.012, 0.036].forEach((cx, idx) => {
-        addHairStrand(crownPartGeo, cx, 0.082, 0.012, -0.25, 0.38, -0.24, 0.85, idx * 0.6, false);
+      const crownPartGeo = trackGeo(buildCrownStrandRibbonGeometry(0.076, 0.026, 0.014, -0.006));
+      [-0.04, -0.02, 0.0, 0.02, 0.04].forEach((cx, idx) => {
+        addHairStrand(
+          crownPartGeo,
+          cx,
+          0.077,
+          0.02,
+          -0.05,
+          Math.PI + 0.34,
+          -0.12,
+          1.0,
+          idx * 0.52,
+          false,
+          true,
+        );
       });
       break;
     }
     case 'undercut': {
       addCrownCap(
         {
-          topThickness: 0.005,
-          sideThickness: 0.004,
+          topThickness: 0.0038,
+          sideThickness: 0.0032,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.018,
-        sideThickness: 0.0125,
+        topThickness: 0.0092,
+        sideThickness: 0.0062,
         frontVMin: 0.7,
         templeVMin: 0.72,
         sideVMin: 0.74,
-        backVMin: 0.56,
-        crownLift: 0.004,
+        backVMin: 0.52,
+        crownLift: 0.002,
         waves: 12,
-        waveAmp: 0.0024,
+        waveAmp: 0.0016,
       });
-      const topSweepGeo = trackGeo(new THREE.CapsuleGeometry(0.048, 0.092, 8, 14));
-      const topSweep = new THREE.Mesh(topSweepGeo, hairMat);
-      topSweep.position.set(0, 0.072, 0.002);
-      topSweep.rotation.set(Math.PI / 2 - 0.14, 0, 0);
-      topSweep.scale.set(1.12, 1.0, 0.85);
-      topSweep.castShadow = true;
-      hairPivot.add(topSweep);
-      const longLockGeo = trackGeo(buildHairLockGeometry(0.092, 0.019, -0.046, 0.014));
-      [-0.038, -0.014, 0.014, 0.038].forEach((lx, idx) => {
-        addHairStrand(longLockGeo, lx, 0.076, 0.046, -0.52, lx * 1.15, 0, 1.3, idx * 0.6);
+      const longLockGeo = trackGeo(buildCrownStrandRibbonGeometry(0.094, 0.028, 0.016, -0.006, 0.7, 0.002));
+      [-0.048, -0.028, -0.009, 0.009, 0.028, 0.048].forEach((lx, idx) => {
+        addHairStrand(
+          longLockGeo,
+          lx,
+          0.074 + (1 - Math.abs(lx) * 10) * 0.004,
+          0.052 - Math.abs(lx) * 0.25,
+          -0.06,
+          Math.PI + lx * 0.9,
+          0,
+          1.25,
+          idx * 0.45,
+          true,
+          true,
+        );
+      });
+      const backUndercutGeo = trackGeo(buildCrownStrandRibbonGeometry(0.076, 0.026, 0.012, -0.008));
+      [-0.032, 0, 0.032].forEach((lx, idx) => {
+        addHairStrand(backUndercutGeo, lx, 0.075, -0.01, -0.08, Math.PI + lx, 0, 1.15, idx * 0.5, false, true);
       });
       break;
     }
     case 'mullet': {
       addCrownCap(
         {
-          topThickness: 0.006,
-          sideThickness: 0.005,
+          topThickness: 0.0046,
+          sideThickness: 0.0038,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
-          backVMin: 0.34,
+          backVMin: 0.32,
           waves: 18,
-          waveAmp: 0.0008,
+          waveAmp: 0.0006,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.017,
-        sideThickness: 0.013,
-        frontVMin: 0.68,
-        templeVMin: 0.62,
-        sideVMin: 0.58,
-        backVMin: 0.34,
+        topThickness: 0.0096,
+        sideThickness: 0.0072,
+        backThickness: 0.011,
+        frontVMin: 0.67,
+        templeVMin: 0.61,
+        sideVMin: 0.55,
+        backVMin: 0.17,
+        crownLift: 0.0022,
         waves: 14,
-        waveAmp: 0.0028,
+        waveAmp: 0.002,
       });
-      const frontSpike = trackGeo(buildHairLockGeometry(0.054, 0.017, 0.028, 0.02));
-      [-0.036, 0, 0.036].forEach((lx, idx) => {
-        addHairStrand(frontSpike, lx, 0.058, 0.058, 0.12, lx * 2, 0, 1.0, idx * 0.5);
+      const frontSpike = trackGeo(buildHairStrandRibbonGeometry(0.054, 0.016, 0.015, 0.012));
+      [-0.044, -0.022, 0, 0.022, 0.044].forEach((lx, idx) => {
+        addHairStrand(frontSpike, lx, 0.057, 0.062 - Math.abs(lx) * 0.2, -0.06, lx * 1.8, 0, 1.18, idx * 0.45);
       });
-      const crownMulletGeo = trackGeo(buildHairLockGeometry(0.072, 0.0185, -0.028, 0.014));
-      [-0.028, 0, 0.028].forEach((cx, idx) => {
-        addHairStrand(crownMulletGeo, cx, 0.082, 0.006, -0.3, cx * 1.4, 0, 0.95, idx * 0.5, false);
-      });
-      const backDrapingGeo = trackGeo(buildHairLockGeometry(0.145, 0.0205, -0.046, 0.008, -0.012));
-      [-0.058, -0.029, 0, 0.029, 0.058].forEach((bx, idx) => {
+      const crownMulletGeo = trackGeo(buildCrownStrandRibbonGeometry(0.084, 0.018, 0.013, -0.008));
+      [-0.036, -0.012, 0.012, 0.036].forEach((cx, idx) => {
         addHairStrand(
-          backDrapingGeo,
-          bx,
-          0.022,
-          -0.084,
-          0.14,
-          Math.PI + bx * 1.8,
+          crownMulletGeo,
+          cx,
+          0.076,
+          0.016,
+          -0.04,
+          Math.PI + cx * 1.1,
           0,
-          1.7,
-          idx * 0.45,
+          1.05,
+          idx * 0.5,
+          false,
+          true,
+        );
+      });
+      const upperMulletBackGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.118, 0.019, 0.028, 0.008, 0.9, 0.0028, 0.008),
+      );
+      [-1.18, -0.88, -0.58, -0.29, 0, 0.29, 0.58, 0.88, 1.18].forEach((off, idx) => {
+        const ang = Math.PI + off;
+        addHairStrand(
+          upperMulletBackGeo,
+          Math.sin(ang) * 0.085,
+          0.036 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.108 - 0.004,
+          -0.22,
+          ang,
+          0,
+          1.45,
+          idx * 0.36,
+          true,
+          false,
+          0.02,
+        );
+      });
+      const lowerMulletNapeGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.138, 0.018, 0.026, 0.005, 1.1, 0.0032, 0.014),
+      );
+      [-1.28, -1.02, -0.76, -0.5, -0.25, 0, 0.25, 0.5, 0.76, 1.02, 1.28].forEach((off, idx) => {
+        const ang = Math.PI + off;
+        addHairStrand(
+          lowerMulletNapeGeo,
+          Math.sin(ang) * 0.084,
+          -0.022 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.118 - 0.004,
+          -0.16,
+          ang,
+          0,
+          1.78,
+          idx * 0.32,
+          true,
+          false,
+          0.02,
         );
       });
       break;
     }
     case 'man_bun': {
       addCrownCap({
-        topThickness: 0.0145,
-        sideThickness: 0.011,
-        frontVMin: 0.67,
-        templeVMin: 0.6,
-        sideVMin: 0.55,
-        backVMin: 0.34,
+        topThickness: 0.0085,
+        sideThickness: 0.0065,
+        backThickness: 0.0095,
+        frontVMin: 0.66,
+        templeVMin: 0.59,
+        sideVMin: 0.54,
+        backVMin: 0.27,
         waves: 14,
-        waveAmp: 0.002,
+        waveAmp: 0.0014,
       });
-      const bunGeo = trackGeo(new THREE.SphereGeometry(0.046, 16, 12));
-      addHairStrand(bunGeo, 0, 0.074, -0.082, 0, 0, 0, 0.72, 0.2);
-      const pullGeo = trackGeo(buildHairLockGeometry(0.084, 0.017, -0.044, 0.014));
-      [-0.032, 0, 0.032].forEach((px, idx) => {
-        addHairStrand(pullGeo, px, 0.078, 0.03, -0.58, px * -1.4, 0, 0.75, idx * 0.5, false);
+      const bunGeo = trackGeo(new THREE.SphereGeometry(0.04, 14, 10));
+      addHairStrand(bunGeo, 0, 0.065, -0.094, 0, Math.PI, 0, 0.85, 0.2, true, false, 0.015, hairMat);
+      const pullGeo = trackGeo(buildCrownStrandRibbonGeometry(0.092, 0.024, 0.012, -0.01));
+      [-0.036, -0.012, 0.012, 0.036].forEach((px, idx) => {
+        addHairStrand(
+          pullGeo,
+          px,
+          0.074,
+          0.028,
+          -0.04,
+          Math.PI - px * 1.4,
+          0,
+          0.9,
+          idx * 0.5,
+          false,
+          true,
+        );
       });
-      const wispGeo = trackGeo(buildHairLockGeometry(0.054, 0.011, -0.018, 0.005));
-      addHairStrand(wispGeo, -0.068, 0.024, 0.016, 0.15, -0.8, 0.25, 1.25, 0.4);
-      addHairStrand(wispGeo, 0.068, 0.024, 0.016, 0.15, 0.8, -0.25, 1.25, 1.1);
+      const wispGeo = trackGeo(buildHairStrandRibbonGeometry(0.062, 0.018, 0.018, 0.005, 0.8, 0.002, 0.004));
+      addHairStrand(wispGeo, -0.074, 0.024, 0.016, -0.1, -1.25, 0.12, 1.35, 0.4);
+      addHairStrand(wispGeo, 0.074, 0.024, 0.016, -0.1, 1.25, -0.12, 1.35, 1.1);
+      addHairStrand(wispGeo, -0.032, -0.01, -0.092, -0.14, Math.PI - 0.35, 0, 1.35, 0.7);
+      addHairStrand(wispGeo, 0.032, -0.01, -0.092, -0.14, Math.PI + 0.35, 0, 1.35, 1.4);
       break;
     }
     case 'long_wavy': {
       addCrownCap({
-        topThickness: 0.0175,
-        sideThickness: 0.014,
-        frontVMin: 0.67,
-        templeVMin: 0.59,
-        sideVMin: 0.54,
-        backVMin: 0.32,
-        crownLift: 0.004,
+        topThickness: 0.0102,
+        sideThickness: 0.0076,
+        backThickness: 0.0115,
+        frontVMin: 0.66,
+        templeVMin: 0.58,
+        sideVMin: 0.52,
+        backVMin: 0.17,
+        crownLift: 0.0026,
         waves: 14,
-        waveAmp: 0.0032,
+        waveAmp: 0.002,
       });
-      const topWaveGeo = trackGeo(buildHairLockGeometry(0.084, 0.0185, -0.03, 0.016));
-      [-0.032, 0, 0.032].forEach((tx, idx) => {
-        addHairStrand(topWaveGeo, tx, 0.082, 0.018, -0.28, tx * 1.4, 0, 1.0, idx * 0.6, false);
+      const topWaveGeo = trackGeo(buildCrownStrandRibbonGeometry(0.088, 0.018, 0.013, -0.008, 1.0, 0.0022));
+      [-0.038, -0.012, 0.012, 0.038].forEach((tx, idx) => {
+        addHairStrand(
+          topWaveGeo,
+          tx,
+          0.077,
+          0.024,
+          -0.04,
+          Math.PI + tx * 1.2,
+          0,
+          1.05,
+          idx * 0.55,
+          false,
+          true,
+        );
       });
-      const longWaveGeo = trackGeo(buildHairLockGeometry(0.18, 0.021, -0.038, 0.01, -0.012));
-      const angles = [1.15, 1.55, 1.95, 2.35, 2.75, 3.14, -2.75, -2.35, -1.95, -1.55, -1.15];
+      const upperLongWaveGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.132, 0.02, 0.028, 0.008, 1.3, 0.0032, 0.01),
+      );
+      const upperAngles = [1.4, 1.78, 2.16, 2.54, 2.92, 3.14, -2.92, -2.54, -2.16, -1.78, -1.4];
+      upperAngles.forEach((ang, idx) => {
+        const px = Math.sin(ang) * 0.086;
+        const pz = Math.cos(ang) * 0.11 - 0.004;
+        addHairStrand(
+          upperLongWaveGeo,
+          px,
+          0.04 + (idx % 2) * 0.006,
+          pz,
+          -0.2,
+          ang,
+          0,
+          1.52 + (idx % 2) * 0.14,
+          idx * 0.36,
+          true,
+          false,
+          0.02,
+        );
+      });
+      const longWaveGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.156, 0.019, 0.028, 0.006, 1.6, 0.0038, 0.015),
+      );
+      const angles = [
+        1.15, 1.4, 1.66, 1.92, 2.18, 2.44, 2.7, 2.96, 3.14, -2.96, -2.7, -2.44, -2.18, -1.92,
+        -1.66, -1.4, -1.15,
+      ];
       angles.forEach((ang, idx) => {
-        const px = Math.sin(ang) * 0.082;
-        const pz = Math.cos(ang) * 0.088 - 0.006;
+        const px = Math.sin(ang) * 0.085;
+        const pz = Math.cos(ang) * 0.118 - 0.004;
         addHairStrand(
           longWaveGeo,
           px,
-          0.048,
+          -0.018 + (idx % 2) * 0.008,
           pz,
-          0.18,
+          -0.16,
           ang,
           0,
-          1.8 + (idx % 2) * 0.18,
-          idx * 0.38,
+          1.82 + (idx % 2) * 0.16,
+          idx * 0.3,
+          true,
+          false,
+          0.022,
         );
       });
-      const frontSweepGeo = trackGeo(buildHairLockGeometry(0.084, 0.0165, 0.024, 0.012));
-      addHairStrand(frontSweepGeo, -0.046, 0.056, 0.058, 0.12, -0.75, 0.25, 1.35, 0.3);
-      addHairStrand(frontSweepGeo, 0.046, 0.056, 0.058, 0.12, 0.75, -0.25, 1.35, 0.9);
+      const frontSweepGeo = trackGeo(buildHairStrandRibbonGeometry(0.082, 0.016, 0.014, 0.008, 1.0, 0.002));
+      addHairStrand(frontSweepGeo, -0.056, 0.054, 0.056, -0.1, -0.78, 0.08, 1.32, 0.3);
+      addHairStrand(frontSweepGeo, 0.056, 0.054, 0.056, -0.1, 0.78, -0.08, 1.32, 0.9);
       break;
     }
     case 'faux_hawk': {
       addCrownCap(
         {
-          topThickness: 0.006,
-          sideThickness: 0.0048,
+          topThickness: 0.0044,
+          sideThickness: 0.0036,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0008,
+          waveAmp: 0.0006,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.0155,
-        sideThickness: 0.0115,
+        topThickness: 0.0086,
+        sideThickness: 0.0062,
         frontVMin: 0.69,
         templeVMin: 0.65,
         sideVMin: 0.64,
-        backVMin: 0.42,
-        crownLift: 0.004,
+        backVMin: 0.38,
+        crownLift: 0.0022,
         waves: 14,
-        waveAmp: 0.0025,
+        waveAmp: 0.0016,
       });
-      const ridgeGeo = trackGeo(buildHairLockGeometry(0.058, 0.021, 0.02, 0.04));
-      for (let i = 0; i < 8; i++) {
-        const t = i / 7;
+      const ridgeGeo = trackGeo(buildHairStrandRibbonGeometry(0.054, 0.022, 0.016, 0.034));
+      for (let i = 0; i < 11; i++) {
+        const t = i / 10;
         addHairStrand(
           ridgeGeo,
-          0,
-          0.064 + Math.sin(t * Math.PI) * 0.016,
+          (i % 2 === 0 ? -1 : 1) * 0.006,
+          0.062 + Math.sin(t * Math.PI) * 0.014,
           0.056 - t * 0.13,
           -0.22 - t * 0.52,
+          (i % 2 === 0 ? -1 : 1) * 0.12,
           0,
-          0,
-          1.15,
-          i * 0.45,
+          1.2,
+          i * 0.38,
+          true,
+          true,
         );
       }
       break;
@@ -3635,179 +4549,274 @@ export function createBoxerRig(
     case 'flattop': {
       addCrownCap(
         {
-          topThickness: 0.0052,
-          sideThickness: 0.0045,
+          topThickness: 0.004,
+          sideThickness: 0.0035,
           frontVMin: 0.68,
           templeVMin: 0.61,
           sideVMin: 0.56,
           backVMin: 0.34,
           waves: 18,
-          waveAmp: 0.0007,
+          waveAmp: 0.0005,
         },
         fadeSideMat,
         false,
       );
       addCrownCap({
-        topThickness: 0.016,
-        sideThickness: 0.012,
+        topThickness: 0.009,
+        sideThickness: 0.0068,
         frontVMin: 0.7,
         templeVMin: 0.68,
         sideVMin: 0.68,
         backVMin: 0.5,
         waves: 16,
-        waveAmp: 0.002,
+        waveAmp: 0.0015,
       });
       const flatGeo = trackGeo(
         new THREE.LatheGeometry(
           [
-            new THREE.Vector2(0.001, -0.028),
-            new THREE.Vector2(0.08, -0.028),
-            new THREE.Vector2(0.085, 0.022),
-            new THREE.Vector2(0.08, 0.027),
-            new THREE.Vector2(0.001, 0.028),
+            new THREE.Vector2(0.001, -0.022),
+            new THREE.Vector2(0.074, -0.022),
+            new THREE.Vector2(0.077, 0.016),
+            new THREE.Vector2(0.072, 0.02),
+            new THREE.Vector2(0.001, 0.021),
           ],
           22,
         ),
       );
       const flatMesh = new THREE.Mesh(flatGeo, hairMat);
-      flatMesh.position.set(0, 0.075, -0.002);
-      flatMesh.scale.set(0.99, 1.0, 1.16);
+      flatMesh.position.set(0, 0.072, -0.002);
+      flatMesh.scale.set(0.98, 1.0, 1.13);
       flatMesh.castShadow = true;
       hairPivot.add(flatMesh);
       break;
     }
     case 'shaggy': {
       addCrownCap({
-        topThickness: 0.018,
-        sideThickness: 0.014,
-        frontVMin: 0.66,
-        templeVMin: 0.58,
-        sideVMin: 0.52,
-        backVMin: 0.3,
-        crownLift: 0.004,
+        topThickness: 0.01,
+        sideThickness: 0.0074,
+        backThickness: 0.0108,
+        frontVMin: 0.65,
+        templeVMin: 0.57,
+        sideVMin: 0.51,
+        backVMin: 0.18,
+        crownLift: 0.0022,
         waves: 16,
-        waveAmp: 0.0034,
+        waveAmp: 0.0022,
       });
-      const shagCrownGeo = trackGeo(buildHairLockGeometry(0.072, 0.018, 0.022, 0.018));
-      [-0.032, 0, 0.032].forEach((cx, idx) => {
-        addHairStrand(shagCrownGeo, cx, 0.082, 0.016, 0.05, cx * 2.2, 0, 1.1, idx * 0.5, false);
+      const shagCrownGeo = trackGeo(buildCrownStrandRibbonGeometry(0.078, 0.017, 0.012, -0.006));
+      [-0.038, -0.012, 0.012, 0.038].forEach((cx, idx) => {
+        addHairStrand(
+          shagCrownGeo,
+          cx,
+          0.076,
+          0.022,
+          -0.04,
+          Math.PI + cx * 1.5,
+          0,
+          1.12,
+          idx * 0.45,
+          false,
+          true,
+        );
       });
-      const shagFrontGeo = trackGeo(buildHairLockGeometry(0.068, 0.017, 0.034, 0.012));
-      const shagBackGeo = trackGeo(buildHairLockGeometry(0.098, 0.019, -0.03, 0.008));
-      [-0.054, -0.027, 0, 0.027, 0.054].forEach((lx, idx) => {
+      const shagFrontGeo = trackGeo(buildHairStrandRibbonGeometry(0.066, 0.016, 0.014, 0.008));
+      [-0.054, -0.036, -0.018, 0, 0.018, 0.036, 0.054].forEach((lx, idx) => {
         addHairStrand(
           shagFrontGeo,
           lx,
-          0.056 + (idx % 2) * 0.005,
-          0.062 - Math.abs(lx) * 0.3,
-          0.22,
-          lx * 3.0,
-          lx * -1.8,
-          1.4,
-          idx * 0.55,
+          0.056 + (idx % 2) * 0.004,
+          0.066 - Math.abs(lx) * 0.3,
+          -0.06,
+          lx * 2.2,
+          lx * -0.6,
+          1.34,
+          idx * 0.45,
         );
       });
-      [-0.064, -0.032, 0, 0.032, 0.064].forEach((bx, idx) => {
+      const shagUpperBackGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.105, 0.019, 0.026, 0.008, 0.8, 0.0022, 0.008),
+      );
+      [-1.2, -0.9, -0.6, -0.3, 0, 0.3, 0.6, 0.9, 1.2].forEach((off, idx) => {
+        const ang = Math.PI + off;
         addHairStrand(
-          shagBackGeo,
-          bx,
-          0.036,
-          -0.08,
-          0.22,
-          Math.PI + bx * 2.2,
+          shagUpperBackGeo,
+          Math.sin(ang) * 0.085,
+          0.038 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.108 - 0.004,
+          -0.2,
+          ang,
           0,
           1.45,
-          idx * 0.65,
+          idx * 0.4,
+          true,
+          false,
+          0.02,
+        );
+      });
+      const shagBackGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.112, 0.018, 0.024, 0.005, 0.9, 0.0025, 0.012),
+      );
+      [-1.32, -1.04, -0.78, -0.52, -0.26, 0, 0.26, 0.52, 0.78, 1.04, 1.32].forEach((off, idx) => {
+        const ang = Math.PI + off;
+        addHairStrand(
+          shagBackGeo,
+          Math.sin(ang) * 0.084,
+          -0.02 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.118 - 0.004,
+          -0.16,
+          ang,
+          0,
+          1.62,
+          idx * 0.35,
+          true,
+          false,
+          0.02,
         );
       });
       break;
     }
     case 'wolf_cut': {
-      // Sculpted Layered Wolf Cut: voluminous choppy crown, textured parted bangs, temple/ear-framing layers & flared multi-tier nape wings
+      // Sleek Layered Wolf Cut: smooth lower occipital nape coverage + fine downward curtain bangs & layered nape tails
       addCrownCap({
-        topThickness: 0.0225,
-        sideThickness: 0.016,
-        frontVMin: 0.64,
-        templeVMin: 0.56,
-        sideVMin: 0.5,
-        backVMin: 0.28,
-        crownLift: 0.0085,
+        topThickness: 0.0088,
+        sideThickness: 0.0066,
+        backThickness: 0.01,
+        frontVMin: 0.645,
+        templeVMin: 0.565,
+        sideVMin: 0.495,
+        backVMin: 0.17,
+        crownLift: 0.0024,
         waves: 16,
-        waveAmp: 0.0042,
+        waveAmp: 0.0018,
       });
 
-      const wolfCrownGeo = trackGeo(buildHairLockGeometry(0.082, 0.02, 0.032, 0.026, 0.01));
+      const wolfCrownGeo = trackGeo(buildCrownStrandRibbonGeometry(0.082, 0.018, 0.012, -0.008));
       const crownLayers = [
-        { x: -0.038, y: 0.076, z: 0.026, rx: 0.06, ry: -0.42, rz: 0.22 },
-        { x: -0.012, y: 0.086, z: 0.03, rx: 0.04, ry: -0.14, rz: 0.08 },
-        { x: 0.016, y: 0.086, z: 0.03, rx: 0.04, ry: 0.16, rz: -0.08 },
-        { x: 0.04, y: 0.075, z: 0.024, rx: 0.06, ry: 0.42, rz: -0.22 },
-        { x: -0.044, y: 0.074, z: -0.018, rx: -0.2, ry: -0.78, rz: 0.24 },
-        { x: 0.0, y: 0.082, z: -0.024, rx: -0.26, ry: 0.0, rz: 0 },
-        { x: 0.044, y: 0.074, z: -0.018, rx: -0.2, ry: 0.78, rz: -0.24 },
+        { x: -0.04, y: 0.074, z: 0.03, ry: Math.PI - 0.34 },
+        { x: -0.015, y: 0.08, z: 0.034, ry: Math.PI - 0.12 },
+        { x: 0.015, y: 0.08, z: 0.034, ry: Math.PI + 0.14 },
+        { x: 0.04, y: 0.074, z: 0.028, ry: Math.PI + 0.34 },
+        { x: -0.042, y: 0.074, z: -0.012, ry: Math.PI - 0.46 },
+        { x: 0.0, y: 0.078, z: -0.018, ry: Math.PI },
+        { x: 0.042, y: 0.074, z: -0.012, ry: Math.PI + 0.46 },
       ];
       crownLayers.forEach((cl, idx) => {
-        addHairStrand(wolfCrownGeo, cl.x, cl.y, cl.z, cl.rx, cl.ry, cl.rz, 1.12, idx * 0.52, false);
+        addHairStrand(wolfCrownGeo, cl.x, cl.y, cl.z, -0.05, cl.ry, 0, 1.12, idx * 0.44, false, true);
       });
 
-      // Choppy sculpted wolf-cut curtain bangs & swept fringe clumps across brow/temples
-      const curtainBangGeo = trackGeo(buildHairLockGeometry(0.084, 0.0165, 0.036, 0.016, 0.012));
+      // Feathered curtain bangs & wispy brow strands hugging forehead cleanly without flaring outward
+      const curtainBangGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.082, 0.017, 0.012, 0.008, 0.7, 0.0016, 0.004),
+      );
       const curtainSpecs = [
-        { x: -0.012, y: 0.064, z: 0.068, rx: 0.16, ry: -0.42, rz: 0.3 },
-        { x: 0.014, y: 0.065, z: 0.068, rx: 0.15, ry: 0.48, rz: -0.32 },
-        { x: -0.034, y: 0.058, z: 0.058, rx: 0.2, ry: -0.76, rz: 0.34 },
-        { x: 0.035, y: 0.058, z: 0.058, rx: 0.2, ry: 0.76, rz: -0.34 },
-        { x: -0.056, y: 0.048, z: 0.04, rx: 0.18, ry: -1.08, rz: 0.28 },
-        { x: 0.056, y: 0.048, z: 0.04, rx: 0.18, ry: 1.08, rz: -0.28 },
-        { x: 0.0, y: 0.07, z: 0.064, rx: 0.22, ry: 0.24, rz: -0.18 },
+        { x: -0.022, y: 0.064, z: 0.069, rx: -0.04, ry: -0.22, rz: 0.08 },
+        { x: -0.005, y: 0.067, z: 0.071, rx: -0.04, ry: -0.08, rz: 0.04 },
+        { x: 0.013, y: 0.066, z: 0.071, rx: -0.04, ry: 0.2, rz: -0.08 },
+        { x: 0.029, y: 0.063, z: 0.068, rx: -0.04, ry: 0.36, rz: -0.1 },
+        { x: -0.042, y: 0.058, z: 0.06, rx: -0.04, ry: -0.58, rz: 0.06 },
+        { x: 0.044, y: 0.057, z: 0.06, rx: -0.04, ry: 0.58, rz: -0.06 },
+        { x: -0.06, y: 0.048, z: 0.044, rx: -0.03, ry: -0.88, rz: 0.02 },
+        { x: 0.06, y: 0.048, z: 0.044, rx: -0.03, ry: 0.88, rz: -0.02 },
       ];
       curtainSpecs.forEach((cb, idx) => {
-        addHairStrand(curtainBangGeo, cb.x, cb.y, cb.z, cb.rx, cb.ry, cb.rz, 1.42, idx * 0.44);
+        addHairStrand(curtainBangGeo, cb.x, cb.y, cb.z, cb.rx, cb.ry, cb.rz, 1.32, idx * 0.38);
       });
 
-      // Ear-framing wispy wolf sideburns & cheek layers
-      const sideFrameGeo = trackGeo(buildHairLockGeometry(0.114, 0.016, -0.012, 0.008, -0.016));
+      // Ear-framing downward sideburns & cheek layers hugging temples/ears smoothly (zero horn splay)
+      const sideFrameGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.112, 0.017, 0.004, 0.002, 0.9, 0.0016, 0.003),
+      );
       [
-        { x: -0.078, y: 0.034, z: 0.012, ry: -1.42, rz: 0.2 },
-        { x: 0.078, y: 0.034, z: 0.012, ry: 1.42, rz: -0.2 },
-        { x: -0.082, y: 0.022, z: -0.02, ry: -1.86, rz: 0.15 },
-        { x: 0.082, y: 0.022, z: -0.02, ry: 1.86, rz: -0.15 },
+        { x: -0.084, y: 0.032, z: 0.014, ry: -1.48, rz: -0.02 },
+        { x: 0.084, y: 0.032, z: 0.014, ry: 1.48, rz: 0.02 },
+        { x: -0.086, y: 0.018, z: -0.02, ry: -1.88, rz: -0.04 },
+        { x: 0.086, y: 0.018, z: -0.02, ry: 1.88, rz: 0.04 },
       ].forEach((sf, idx) => {
-        addHairStrand(sideFrameGeo, sf.x, sf.y, sf.z, 0.12, sf.ry, sf.rz, 1.65, idx * 0.6);
+        addHairStrand(sideFrameGeo, sf.x, sf.y, sf.z, -0.02, sf.ry, sf.rz, 1.15, idx * 0.52);
       });
 
-      // Upper back shaggy volume + lower flared nape wing spikes
-      const upperWolfBackGeo = trackGeo(buildHairLockGeometry(0.116, 0.0195, -0.038, 0.012, -0.018));
-      [-0.06, -0.03, 0.0, 0.03, 0.06].forEach((bx, idx) => {
+      // Full multi-tier back occipital volume + flared nape wolf-tail layers anchored safely outside skull
+      const upperWolfBackGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.12, 0.019, 0.026, 0.008, 0.9, 0.0022, 0.01),
+      );
+      [-1.22, -0.92, -0.62, -0.31, 0.0, 0.31, 0.62, 0.92, 1.22].forEach((off, idx) => {
+        const ang = Math.PI + off;
         addHairStrand(
           upperWolfBackGeo,
-          bx,
-          0.044 + (idx % 2) * 0.006,
-          -0.078 + Math.abs(bx) * 0.2,
-          0.16,
-          Math.PI + bx * 2.5,
+          Math.sin(ang) * 0.085,
+          0.036 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.108 - 0.004,
+          -0.22,
+          ang,
           0,
-          1.55,
-          idx * 0.5,
+          1.5,
+          idx * 0.36,
+          true,
+          false,
+          0.02,
         );
       });
 
-      const lowerWolfNapeGeo = trackGeo(buildHairLockGeometry(0.152, 0.017, -0.048, 0.006, -0.028));
-      [-0.072, -0.048, -0.024, 0.0, 0.024, 0.048, 0.072].forEach((bx, idx) => {
+      const lowerWolfNapeGeo = trackGeo(
+        buildHairStrandRibbonGeometry(0.132, 0.019, 0.024, 0.004, 1.1, 0.0028, 0.016),
+      );
+      [-1.34, -1.07, -0.8, -0.54, -0.27, 0.0, 0.27, 0.54, 0.8, 1.07, 1.34].forEach((off, idx) => {
+        const ang = Math.PI + off;
         addHairStrand(
           lowerWolfNapeGeo,
-          bx,
-          0.014 + (idx % 2) * 0.005,
-          -0.085 + Math.abs(bx) * 0.25,
-          0.18,
-          Math.PI + bx * 3.0,
+          Math.sin(ang) * 0.084,
+          -0.022 + (idx % 2) * 0.006,
+          Math.cos(ang) * 0.118 - 0.004,
+          -0.16,
+          ang,
           0,
-          1.88,
-          idx * 0.42,
+          1.76,
+          idx * 0.3,
+          true,
+          false,
+          0.022,
         );
       });
       break;
     }
+  }
+
+  // Dense InstancedMesh of 240-540 individual ultra-tiny 3D hair micro-strands (helai-helai sangat kecil & banyak)
+  const microPlacements = generateMicroHairPlacements(appearance.hairStyle);
+  if (microPlacements.length > 0) {
+    const microGeo = trackGeo(
+      buildMicroHairStrandGeometry(isCurlyMicroHairStyle(appearance.hairStyle)),
+    );
+    const metaArray = new Float32Array(microPlacements.length * 4);
+    const microInst = new THREE.InstancedMesh(microGeo, hairMicroMat, microPlacements.length);
+    const dummy = new THREE.Object3D();
+    dummy.rotation.order = 'YXZ';
+    const shadeColor = new THREE.Color();
+
+    for (let i = 0; i < microPlacements.length; i++) {
+      const p = microPlacements[i];
+      dummy.position.set(p.x, p.y, p.z);
+      dummy.rotation.set(p.rx, p.ry, p.rz);
+      dummy.scale.set(p.sx, p.sy, p.sz);
+      dummy.updateMatrix();
+      microInst.setMatrixAt(i, dummy.matrix);
+
+      shadeColor.setRGB(p.tint, p.tint * 0.995, p.tint * 0.985);
+      microInst.setColorAt(i, shadeColor);
+
+      metaArray[i * 4] = p.flexScale;
+      metaArray[i * 4 + 1] = p.phaseOffset;
+      metaArray[i * 4 + 2] = p.radialAngleY;
+      metaArray[i * 4 + 3] = Math.cos(p.radialAngleY) < -0.2 ? 1 : 0;
+    }
+    microGeo.setAttribute('aHairMeta', new THREE.InstancedBufferAttribute(metaArray, 4));
+    microInst.instanceMatrix.needsUpdate = true;
+    if (microInst.instanceColor) {
+      microInst.instanceColor.needsUpdate = true;
+    }
+    microInst.computeBoundingSphere();
+    microInst.castShadow = false;
+    hairPivot.add(microInst);
   }
 
   // 4. Anatomically Sculpted Arms, Wrist Hand-Wraps & Ergonomic Boxing Gloves
@@ -3929,26 +4938,34 @@ export function createBoxerRig(
   const leftArm = buildArm(-1);
   const rightArm = buildArm(1);
 
-  // 5. Relaxed Knee-Length Athletic Shorts, Muscular Legs & Boxing Boots
+  // 5. Relaxed Knee-Length Athletic Shorts, Anatomical Muscular Legs & Sculpted Boxing Shoes
   const isTallLacedBoots = appearance.bootStyle === 'tall_laced';
-  const bootCuffMat = isTallLacedBoots
-    ? trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0x9ca3af,
-          roughness: 0.84,
-          metalness: 0.04,
-        }),
-      )
-    : null;
-  const bootLaceMat = isTallLacedBoots
-    ? trackMat(
-        new THREE.MeshStandardMaterial({
-          color: 0xf1f5f9,
-          roughness: 0.55,
-          metalness: 0.05,
-        }),
-      )
-    : null;
+  const bootCuffMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: isTallLacedBoots
+        ? 0x9ca3af
+        : new THREE.Color(appearance.bootColor).lerp(new THREE.Color(appearance.trunksTrimColor), 0.32),
+      roughness: 0.78,
+      metalness: 0.06,
+    }),
+  );
+  const bootLaceMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xf1f5f9,
+      roughness: 0.52,
+      metalness: 0.06,
+    }),
+  );
+  const bootTongueMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: new THREE.Color(appearance.bootColor).multiplyScalar(0.68),
+      roughness: 0.82,
+      metalness: 0.04,
+    }),
+  );
+
+  const kneeCapGeoShared = trackGeo(buildSculptedKneeGeometry(buildRatio));
+  const shaftGeoShared = trackGeo(buildSculptedBoxingBootShaftGeometry(isTallLacedBoots, buildRatio));
 
   const buildLeg = (side: -1 | 1) => {
     const hip = new THREE.Group();
@@ -3958,7 +4975,10 @@ export function createBoxerRig(
     const hipBone = new THREE.Bone();
     hip.add(hipBone);
 
-    const thighGeo = trackGeo(buildSculptedLimbGeometry(0.42, 'thigh', buildRatio));
+    const shortsClothBone = new THREE.Bone();
+    hip.add(shortsClothBone);
+
+    const thighGeo = trackGeo(buildSculptedLimbGeometry(0.42, 'thigh', buildRatio, side));
     const thigh = new THREE.Mesh(thighGeo, skinMat);
     thigh.castShadow = true;
     hip.add(thigh);
@@ -3967,138 +4987,128 @@ export function createBoxerRig(
     knee.position.set(0, -0.42, 0);
     hip.add(knee);
 
-    const kneeCapGeo = trackGeo(new THREE.SphereGeometry(0.056, 12, 10));
-    const kneeCap = new THREE.Mesh(kneeCapGeo, skinMat);
-    kneeCap.scale.set(0.98, 1.12, 0.96);
-    kneeCap.position.set(0, -0.002, 0.005);
+    const kneeCap = new THREE.Mesh(kneeCapGeoShared, skinMat);
+    kneeCap.position.set(0, 0, 0.001);
+    kneeCap.castShadow = false;
     knee.add(kneeCap);
 
-    const calfGeo = trackGeo(buildSculptedLimbGeometry(0.36, 'calf', buildRatio));
+    const calfGeo = trackGeo(buildSculptedLimbGeometry(0.36, 'calf', buildRatio, side));
     const calf = new THREE.Mesh(calfGeo, skinMat);
     calf.castShadow = true;
     knee.add(calf);
 
-    if (isTallLacedBoots && bootCuffMat && bootLaceMat) {
-      // Sculpted tall calf-hugging boxing boot shaft (reaches up to upper-calf below knee)
-      const shaftSegs = 12;
-      const shaftProfile: THREE.Vector2[] = [];
-      for (let i = 0; i <= shaftSegs; i++) {
-        const s = i / shaftSegs; // 0 = ankle (-0.385), 1 = upper calf (-0.112)
-        const py = THREE.MathUtils.lerp(-0.385, -0.112, s);
-        const tCalf = Math.max(0, Math.min(1, -py / 0.36));
-        const calfBell = Math.exp(-Math.pow((tCalf - 0.34) / 0.24, 2));
-        const r = THREE.MathUtils.lerp(0.058, 0.043, tCalf) + calfBell * 0.019 + 0.004;
-        shaftProfile.push(new THREE.Vector2(r, py));
-      }
-      const bootShaftGeo = trackGeo(new THREE.LatheGeometry(shaftProfile, 20));
-      const bootShaft = new THREE.Mesh(bootShaftGeo, bootMat);
-      bootShaft.scale.set(0.96, 1, 1.08);
-      bootShaft.castShadow = true;
-      knee.add(bootShaft);
+    // Sculpted calf/ankle-hugging boxing boot shaft (mid-top pro trainer or tall pro ring boot)
+    const bootShaft = new THREE.Mesh(shaftGeoShared, bootMat);
+    bootShaft.castShadow = true;
+    knee.add(bootShaft);
 
-      // Thick plush ribbed grey fold-over sock collar cuff at top of boot
-      const collarGeo = trackGeo(new THREE.CylinderGeometry(0.068, 0.066, 0.044, 20));
+    // Padded front shoe tongue tucked behind criss-cross laces
+    const tongueHeight = isTallLacedBoots ? 0.255 : 0.138;
+    const tongueGeo = trackGeo(new THREE.BoxGeometry(0.028, tongueHeight, 0.01));
+    const tongue = new THREE.Mesh(tongueGeo, bootTongueMat);
+    tongue.position.set(
+      0,
+      isTallLacedBoots ? -0.245 : -0.312,
+      isTallLacedBoots ? 0.044 : 0.041,
+    );
+    tongue.rotation.x = -0.04;
+    knee.add(tongue);
+
+    if (isTallLacedBoots) {
+      // Sleek contoured fold-over athletic boot collar hugging the exact upper calf (zero wide flared drum)
+      const tTopCalf = 0.112 / 0.36;
+      const calfTopBell = Math.exp(-Math.pow((tTopCalf - 0.34) / 0.23, 2));
+      const mScaleCollar = 1 + THREE.MathUtils.clamp(buildRatio, -0.16, 0.16) * 0.42;
+      const collarRx = (THREE.MathUtils.lerp(0.0535, 0.035, tTopCalf) + calfTopBell * 0.0155) * mScaleCollar + 0.0048;
+      const collarRz = (THREE.MathUtils.lerp(0.0555, 0.041, tTopCalf) + calfTopBell * 0.0185) * mScaleCollar + 0.0062;
+
+      const collarGeo = trackGeo(new THREE.TorusGeometry(1, 0.011, 10, 22));
       const collar = new THREE.Mesh(collarGeo, bootCuffMat);
-      collar.position.set(0, -0.092, -0.003);
-      collar.scale.set(0.98, 1, 1.08);
+      collar.position.set(0, -0.114, 0.0);
+      collar.rotation.x = Math.PI / 2 + 0.08;
+      collar.scale.set(collarRx, collarRz, 1.45);
       collar.castShadow = true;
       knee.add(collar);
 
-      const collarRibGeo = trackGeo(new THREE.CapsuleGeometry(0.0046, 0.036, 4, 6));
-      for (let r = 0; r < 16; r++) {
-        const ang = (r / 16) * Math.PI * 2;
-        const rib = new THREE.Mesh(collarRibGeo, bootCuffMat);
-        rib.position.set(
-          Math.sin(ang) * 0.068 * 0.98,
-          -0.092,
-          -0.003 + Math.cos(ang) * 0.068 * 1.08,
-        );
-        knee.add(rib);
-      }
-
-      // Vertical front tongue & crisp white criss-cross laces all the way up the shin
-      const laceStripBarGeo = trackGeo(new THREE.CylinderGeometry(0.0021, 0.0021, 0.027, 6));
-      const eyeletGeo = trackGeo(new THREE.SphereGeometry(0.0025, 6, 6));
-      for (let li = 0; li < 11; li++) {
-        const frac = li / 10;
-        const ly = THREE.MathUtils.lerp(-0.365, -0.125, frac);
-        const tCalf = Math.max(0, Math.min(1, -ly / 0.36));
-        const calfBell = Math.exp(-Math.pow((tCalf - 0.34) / 0.24, 2));
-        const frontZ = (THREE.MathUtils.lerp(0.058, 0.043, tCalf) + calfBell * 0.019 + 0.004) * 1.08;
-        for (const diag of [-1, 1]) {
-          const lace = new THREE.Mesh(laceStripBarGeo, bootLaceMat);
-          lace.position.set(0, ly, frontZ + 0.0018);
-          lace.rotation.z = diag * 0.74;
-          knee.add(lace);
-
-          const eyelet = new THREE.Mesh(eyeletGeo, bootLaceMat);
-          eyelet.position.set(diag * 0.011, ly + 0.007, frontZ + 0.001);
-          knee.add(eyelet);
-        }
-      }
+      const collarTrimGeo = trackGeo(new THREE.TorusGeometry(1, 0.0045, 8, 22));
+      const collarTrim = new THREE.Mesh(collarTrimGeo, bootMat);
+      collarTrim.position.set(0, -0.129, 0.0);
+      collarTrim.rotation.x = Math.PI / 2 + 0.08;
+      collarTrim.scale.set(collarRx * 1.01, collarRz * 1.01, 1.0);
+      knee.add(collarTrim);
     } else {
-      const bootUpperGeo = trackGeo(new THREE.CylinderGeometry(0.05, 0.045, 0.145, 16));
-      const bootUpper = new THREE.Mesh(bootUpperGeo, bootMat);
-      bootUpper.position.y = -0.32;
-      bootUpper.castShadow = true;
-      knee.add(bootUpper);
+      // Sculpted snug mid-top ankle collar roll hugging Achilles & ankle bone
+      const midCollarGeo = trackGeo(new THREE.TorusGeometry(0.041, 0.0078, 8, 18));
+      const midCollar = new THREE.Mesh(midCollarGeo, bootCuffMat);
+      midCollar.position.set(0, -0.24, -0.001);
+      midCollar.rotation.x = Math.PI / 2 + 0.14;
+      midCollar.scale.set(1.0, 1.15, 1.0);
+      midCollar.castShadow = true;
+      knee.add(midCollar);
     }
 
-    // Articulated Ankle Hinge (keeps boot sole level with canvas and allows toe push-off)
+    // Crisp criss-cross laces & eyelets along boot shaft (both tall_laced and standard pro shoes!)
+    const shaftLaceCount = isTallLacedBoots ? 11 : 5;
+    const laceTopY = isTallLacedBoots ? -0.125 : -0.252;
+    const laceStripBarGeo = trackGeo(new THREE.CylinderGeometry(0.0021, 0.0021, 0.026, 6));
+    const eyeletGeo = trackGeo(new THREE.SphereGeometry(0.0024, 6, 6));
+    const mScaleLace = 1 + THREE.MathUtils.clamp(buildRatio, -0.16, 0.16) * 0.42;
+    for (let li = 0; li < shaftLaceCount; li++) {
+      const frac = li / Math.max(1, shaftLaceCount - 1);
+      const ly = THREE.MathUtils.lerp(-0.366, laceTopY, frac);
+      const tCalf = THREE.MathUtils.clamp(-ly / 0.36, 0, 1);
+      const calfBell = Math.exp(-Math.pow((tCalf - 0.34) / 0.23, 2));
+      const frontZ = (THREE.MathUtils.lerp(0.056, 0.042, tCalf) + calfBell * 0.0185) * mScaleLace + 0.0026;
+      for (const diag of [-1, 1]) {
+        const lace = new THREE.Mesh(laceStripBarGeo, bootLaceMat);
+        lace.position.set(0, ly, frontZ + 0.0018);
+        lace.rotation.z = diag * 0.74;
+        knee.add(lace);
+
+        const eyelet = new THREE.Mesh(eyeletGeo, bootLaceMat);
+        eyelet.position.set(diag * 0.011, ly + 0.006, frontZ + 0.001);
+        knee.add(eyelet);
+      }
+    }
+
+    // Articulated Ankle Hinge (keeps boot sole flush with ring canvas and allows toe push-off)
     const ankle = new THREE.Group();
     ankle.position.set(0, -0.385, 0);
     knee.add(ankle);
 
-    const ankleJointGeo = trackGeo(new THREE.SphereGeometry(0.043, 12, 10));
-    const ankleJoint = new THREE.Mesh(ankleJointGeo, bootMat);
-    ankleJoint.scale.set(0.96, 0.85, 1.05);
-    ankle.add(ankleJoint);
+    // Sculpted anatomical boxing boot foot upper & contoured thin rubber outsole
+    const footLastGeo = trackGeo(buildSculptedBoxingBootFootGeometry(side));
+    const bootFoot = new THREE.Mesh(footLastGeo, bootMat);
+    bootFoot.castShadow = true;
+    ankle.add(bootFoot);
 
-    const heelGeo = trackGeo(new THREE.CapsuleGeometry(0.038, 0.035, 6, 10));
-    const heel = new THREE.Mesh(heelGeo, bootMat);
-    heel.rotation.x = Math.PI / 2;
-    heel.position.set(0, -0.022, -0.014);
-    heel.castShadow = true;
-    ankle.add(heel);
+    const soleGeo = trackGeo(buildSculptedBoxingBootSoleGeometry(side));
+    const sole = new THREE.Mesh(soleGeo, soleMat);
+    sole.castShadow = true;
+    ankle.add(sole);
 
-    const bootToeGeo = trackGeo(new THREE.CapsuleGeometry(0.042, 0.105, 6, 12));
-    const bootToe = new THREE.Mesh(bootToeGeo, bootMat);
-    bootToe.rotation.x = Math.PI / 2;
-    bootToe.scale.set(1.05, 1, 0.72);
-    bootToe.position.set(0, -0.02, 0.05);
-    bootToe.castShadow = true;
-    ankle.add(bootToe);
-
-    if (isTallLacedBoots && bootLaceMat) {
-      // Continue white criss-cross laces onto the top vamp of the boot foot
-      const vampLaceGeo = trackGeo(new THREE.CylinderGeometry(0.002, 0.002, 0.024, 6));
-      for (let vi = 0; vi < 4; vi++) {
-        const vz = 0.018 + vi * 0.016;
-        const vy = 0.007 - vi * 0.0035;
-        for (const diag of [-1, 1]) {
-          const vLace = new THREE.Mesh(vampLaceGeo, bootLaceMat);
-          vLace.position.set(0, vy, vz);
-          vLace.rotation.x = Math.PI / 2 - 0.3;
-          vLace.rotation.z = diag * 0.72;
-          ankle.add(vLace);
-        }
+    // Crisp vamp criss-cross laces bridging forefoot throat up into boot shaft
+    const vampLaceGeo = trackGeo(new THREE.CylinderGeometry(0.002, 0.002, 0.024, 6));
+    for (let vi = 0; vi < 4; vi++) {
+      const vz = 0.018 + vi * 0.0165;
+      const vy = 0.007 - vi * 0.0042;
+      for (const diag of [-1, 1]) {
+        const vLace = new THREE.Mesh(vampLaceGeo, bootLaceMat);
+        vLace.position.set(0, vy, vz);
+        vLace.rotation.x = Math.PI / 2 - 0.32;
+        vLace.rotation.z = diag * 0.72;
+        ankle.add(vLace);
       }
     }
 
-    const soleGeo = trackGeo(new THREE.CapsuleGeometry(0.044, 0.118, 6, 12));
-    const sole = new THREE.Mesh(soleGeo, soleMat);
-    sole.rotation.x = Math.PI / 2;
-    sole.scale.set(1.08, 1, 0.34);
-    sole.position.set(0, -0.047, 0.042);
-    ankle.add(sole);
-
-    return { hip, hipBone, knee, ankle };
+    return { hip, hipBone, shortsClothBone, knee, ankle };
   };
 
   const leftLeg = buildLeg(-1);
   const rightLeg = buildLeg(1);
 
-  // Bind seamless skinned boxing shorts to pelvisBone (0), leftHipBone (1), rightHipBone (2)
+  // Bind seamless skinned boxing shorts to pelvisBone (0), leftHipBone (1), rightHipBone (2),
+  // leftShortsClothBone (3), and rightShortsClothBone (4)
   root.updateMatrixWorld(true);
   const shortsGeo = trackGeo(
     buildUnifiedShortsGeometry(buildRatio, Boolean(appearance.trunksWaistbandPatch)),
@@ -4107,7 +5117,13 @@ export function createBoxerRig(
   shortsMesh.castShadow = true;
   shortsMesh.receiveShadow = true;
   shortsMesh.frustumCulled = false;
-  const shortsSkeleton = new THREE.Skeleton([pelvisBone, leftLeg.hipBone, rightLeg.hipBone]);
+  const shortsSkeleton = new THREE.Skeleton([
+    pelvisBone,
+    leftLeg.hipBone,
+    rightLeg.hipBone,
+    leftLeg.shortsClothBone,
+    rightLeg.shortsClothBone,
+  ]);
   pelvis.add(shortsMesh);
   shortsMesh.bind(shortsSkeleton);
   skeletons.push(shortsSkeleton);
@@ -4131,6 +5147,8 @@ export function createBoxerRig(
     rightHip: rightLeg.hip,
     rightKnee: rightLeg.knee,
     rightAnkle: rightLeg.ankle,
+    leftShortsClothBone: leftLeg.shortsClothBone,
+    rightShortsClothBone: rightLeg.shortsClothBone,
     leftGloveWorldPos: new THREE.Vector3(),
     rightGloveWorldPos: new THREE.Vector3(),
     headWorldPos: new THREE.Vector3(),
@@ -4146,6 +5164,8 @@ export function createBoxerRig(
     torsoMat,
     headMat,
     hairMat,
+    hairStrandMat,
+    hairMicroMat,
     gloveMat,
     shortsMat: trunksMat,
     shortsLeftMat: trunksMat,
@@ -4394,35 +5414,262 @@ function stepRagdollLimb(
   limb.angleY = THREE.MathUtils.clamp(limb.angleY, -0.7, 0.7);
 }
 
+const _gravTmpVec = new THREE.Vector3();
+const _gravTmpQuat = new THREE.Quaternion();
+const _gravTmpPelvisQuat = new THREE.Quaternion();
+
+/**
+ * Applies pre-integrated hair spring values to individual strands in 'YXZ' radial order,
+ * allowing lush outward bounce while strictly blocking inward skull/neck penetration.
+ * Also shared by instant replay so replay motion matches live gameplay.
+ */
+export function applyHairSpringValuesToRig(
+  rig: BoxerRig,
+  hairSpringX: number,
+  hairSpringZ: number,
+  timeSec = 0,
+  moveSpeed = 0,
+  headPitchX = 0,
+): void {
+  // Keep scalp cap locked onto cranium so hairline never sinks into forehead or occipital bone
+  rig.hairPivot.rotation.set(0, 0, 0);
+
+  const neckClear = headPitchX < -0.04 ? Math.min(0.28, (-headPitchX - 0.04) * 0.48) : 0;
+
+  const microPhys = rig.hairMicroMat?.userData.hairPhysicsUniforms as
+    | HairPhysicsUniforms
+    | undefined;
+  if (microPhys) {
+    microPhys.uHairSpring.value.set(hairSpringX, hairSpringZ);
+    microPhys.uHairTime.value = timeSec;
+    microPhys.uHairSpeed.value = moveSpeed;
+    microPhys.uHairNeckClear.value = neckClear;
+  }
+
+  for (let i = 0; i < rig.hairStrands.length; i++) {
+    const s = rig.hairStrands[i];
+    const flutter = Math.sin(timeSec * 8.6 + s.phaseOffset) * (0.036 + moveSpeed * 0.048);
+    const crossFlutter = Math.cos(timeSec * 6.4 + s.phaseOffset * 1.3) * (0.022 + moveSpeed * 0.032);
+
+    if (s.isCrown) {
+      s.pivot.rotation.x =
+        s.baseRotX - Math.abs(hairSpringX) * 0.24 * s.flexScale - Math.max(0, hairSpringX) * 0.14 * s.flexScale + flutter * 0.45;
+      s.pivot.rotation.y = s.baseRotY + crossFlutter * 0.25;
+      s.pivot.rotation.z =
+        s.baseRotZ + THREE.MathUtils.clamp(hairSpringZ * 0.42 * s.flexScale, -0.32, 0.32) + crossFlutter * 0.35;
+      continue;
+    }
+
+    const sinY = Math.sin(s.baseRotY);
+    const cosY = Math.cos(s.baseRotY);
+    // Project global hair whip (Z=hairSpringX, X=hairSpringZ) onto radial outward & tangential axes
+    const radImpulse = hairSpringZ * sinY + hairSpringX * cosY;
+    const tanImpulse = hairSpringZ * cosY - hairSpringX * sinY;
+
+    const inwardMax = s.inwardClamp ?? 0.032;
+    const clampedRad = THREE.MathUtils.clamp(radImpulse, -inwardMax, 0.62);
+    const backExtra = cosY < -0.2 ? neckClear * (-cosY) : 0;
+
+    s.pivot.rotation.x = Math.min(
+      0.04,
+      s.baseRotX - clampedRad * s.flexScale * 0.54 - backExtra + Math.min(0.014, flutter * 0.55),
+    );
+    s.pivot.rotation.y = s.baseRotY + crossFlutter * 0.18;
+    s.pivot.rotation.z =
+      s.baseRotZ +
+      THREE.MathUtils.clamp(tanImpulse * s.flexScale * 0.58, -0.4, 0.4) +
+      crossFlutter * 0.45;
+  }
+}
+
 function applyHairSpringToRig(rig: BoxerRig, state: BoxerAnimState, d: number, accelF: number, accelS: number) {
-  // 2nd-order hair spring reacting to footwork acceleration, bobbing, head snaps, and ragdoll gravity
-  const stiff = 125;
-  const damp = 10.5;
+  // 2nd-order hair spring reacting to footwork acceleration, head angular snaps, stance bobbing & ragdoll gravity
+  const stiff = 82;
+  const damp = 7.4;
+
+  const hx = rig.head.rotation.x;
+  const hy = rig.head.rotation.y;
+  const hz = rig.head.rotation.z;
+  const headVelX = d > 0.0001 ? THREE.MathUtils.clamp((hx - (state.prevHeadRotX ?? hx)) / d, -14, 14) : 0;
+  const headVelY = d > 0.0001 ? THREE.MathUtils.clamp((hy - (state.prevHeadRotY ?? hy)) / d, -14, 14) : 0;
+  const headVelZ = d > 0.0001 ? THREE.MathUtils.clamp((hz - (state.prevHeadRotZ ?? hz)) / d, -14, 14) : 0;
+  state.prevHeadRotX = hx;
+  state.prevHeadRotY = hy;
+  state.prevHeadRotZ = hz;
 
   const inertiaX =
-    -accelF * 18 -
-    state.headSpringVelX * 0.45 +
-    Math.sin(state.time * 7.2) * (0.65 + state.moveSpeed * 0.75);
+    -accelF * 19 -
+    state.headSpringVelX * 0.55 -
+    headVelX * 1.9 +
+    Math.sin(state.time * 6.8) * (1.25 + state.moveSpeed * 0.95);
   const inertiaZ =
-    accelS * 18 -
-    state.headSpringVelZ * 0.45 +
-    Math.cos(state.time * 3.6) * 0.45;
+    accelS * 19 -
+    state.headSpringVelZ * 0.55 -
+    headVelZ * 2.1 -
+    headVelY * 1.4 +
+    Math.cos(state.time * 3.8) * 0.95;
 
   state.hairVelX += (-stiff * state.hairSpringX - damp * state.hairVelX + inertiaX) * d;
   state.hairVelZ += (-stiff * state.hairSpringZ - damp * state.hairVelZ + inertiaZ) * d;
 
-  state.hairSpringX = THREE.MathUtils.clamp(state.hairSpringX + state.hairVelX * d, -0.45, 0.45);
-  state.hairSpringZ = THREE.MathUtils.clamp(state.hairSpringZ + state.hairVelZ * d, -0.45, 0.45);
+  state.hairSpringX = THREE.MathUtils.clamp(state.hairSpringX + state.hairVelX * d, -0.52, 0.52);
+  state.hairSpringZ = THREE.MathUtils.clamp(state.hairSpringZ + state.hairVelZ * d, -0.52, 0.52);
 
-  rig.hairPivot.rotation.x = state.hairSpringX * 0.35;
-  rig.hairPivot.rotation.z = state.hairSpringZ * 0.35;
+  applyHairSpringValuesToRig(
+    rig,
+    state.hairSpringX,
+    state.hairSpringZ,
+    state.time,
+    state.moveSpeed,
+    rig.head.rotation.x,
+  );
+}
 
-  for (let i = 0; i < rig.hairStrands.length; i++) {
-    const s = rig.hairStrands[i];
-    const flutter = Math.sin(state.time * 9.5 + s.phaseOffset) * (0.025 + state.moveSpeed * 0.032);
-    s.pivot.rotation.x = s.baseRotX + state.hairSpringX * s.flexScale + flutter;
-    s.pivot.rotation.z = s.baseRotZ + state.hairSpringZ * s.flexScale;
+/**
+ * Secondary damped cloth & KO-gravity ragdoll spring for left/right shorts sleeves.
+ * Asymmetric radial limits prevent hem/thigh cloth from ever penetrating into the legs.
+ */
+function stepShortsClothPhysics(
+  rig: BoxerRig,
+  state: BoxerAnimState,
+  d: number,
+  accelF: number,
+  accelS: number,
+  isRagdoll: boolean,
+  floorSlapImpulse = false,
+): void {
+  const lHipX = rig.leftHip.rotation.x;
+  const rHipX = rig.rightHip.rotation.x;
+  const pelY = rig.pelvis.position.y;
+
+  const velLHipX =
+    d > 0.0001
+      ? THREE.MathUtils.clamp((lHipX - (state.prevLHipRotX ?? lHipX)) / d, -14, 14)
+      : 0;
+  const velRHipX =
+    d > 0.0001
+      ? THREE.MathUtils.clamp((rHipX - (state.prevRHipRotX ?? rHipX)) / d, -14, 14)
+      : 0;
+  const velPelY =
+    d > 0.0001
+      ? THREE.MathUtils.clamp((pelY - (state.prevPelvisYPos ?? pelY)) / d, -12, 12)
+      : 0;
+
+  state.prevLHipRotX = lHipX;
+  state.prevRHipRotX = rHipX;
+  state.prevPelvisYPos = pelY;
+
+  let lx = state.shortsClothLX ?? 0;
+  let lz = state.shortsClothLZ ?? 0;
+  let lvx = state.shortsClothLVX ?? 0;
+  let lvz = state.shortsClothLVZ ?? 0;
+  let rx = state.shortsClothRX ?? 0;
+  let rz = state.shortsClothRZ ?? 0;
+  let rvx = state.shortsClothRVX ?? 0;
+  let rvz = state.shortsClothRVZ ?? 0;
+
+  if (floorSlapImpulse) {
+    lvx += (Math.random() - 0.5) * 1.4;
+    lvz -= 1.6;
+    rvx += (Math.random() - 0.5) * 1.4;
+    rvz += 1.6;
   }
+
+  _gravTmpPelvisQuat.setFromEuler(rig.pelvis.rotation);
+
+  const stepSide = (
+    hipQuatSrc: THREE.Euler,
+    sideSign: -1 | 1,
+    cx: number,
+    cz: number,
+    cvx: number,
+    cvz: number,
+    velHipX: number,
+  ): [number, number, number, number] => {
+    // Transform world gravity (0, -1, 0) into local hip bone space so KO falls drape fabric toward the mat
+    _gravTmpQuat.setFromEuler(hipQuatSrc);
+    _gravTmpPelvisQuat.multiply(_gravTmpQuat);
+    _gravTmpVec.set(0, -1, 0).applyQuaternion(_gravTmpPelvisQuat.invert());
+    // Restore pelvis quat for next side
+    _gravTmpPelvisQuat.setFromEuler(rig.pelvis.rotation);
+
+    const gravWeight = isRagdoll ? 0.21 : 0.085;
+    const targetGravX = -_gravTmpVec.z * gravWeight;
+    const targetGravZ = _gravTmpVec.x * gravWeight;
+
+    const flutterX = isRagdoll ? 0 : Math.sin(state.time * 8.6 + sideSign * 1.3) * (0.04 + state.moveSpeed * 0.14);
+    const flutterZ = isRagdoll ? 0 : Math.cos(state.time * 6.8 + sideSign * 0.9) * (0.03 + state.moveSpeed * 0.1);
+
+    const stiff = isRagdoll ? 48 : 88;
+    const damp = isRagdoll ? 6.2 : 9.4;
+
+    const forceX =
+      -stiff * (cx - targetGravX) -
+      damp * cvx -
+      accelF * 0.28 -
+      velHipX * 0.45 +
+      flutterX;
+    const forceZ =
+      -stiff * (cz - targetGravZ) -
+      damp * cvz +
+      accelS * 0.28 +
+      sideSign * Math.max(0, -velPelY) * 0.35 +
+      flutterZ;
+
+    let nvx = cvx + forceX * d;
+    let nvz = cvz + forceZ * d;
+    let nx = cx + nvx * d;
+    let nz = cz + nvz * d;
+
+    nx = THREE.MathUtils.clamp(nx, -0.085, 0.085);
+    // Asymmetric Z limit: cloth flares generously outward from body, tightly clamped inward against medial thigh
+    const minZ = sideSign < 0 ? -0.17 : -0.036;
+    const maxZ = sideSign < 0 ? 0.036 : 0.17;
+    if (nz < minZ) {
+      nz = minZ;
+      nvz *= -0.2;
+    } else if (nz > maxZ) {
+      nz = maxZ;
+      nvz *= -0.2;
+    }
+    return [nx, nz, nvx, nvz];
+  };
+
+  [lx, lz, lvx, lvz] = stepSide(rig.leftHip.rotation, -1, lx, lz, lvx, lvz, velLHipX);
+  [rx, rz, rvx, rvz] = stepSide(rig.rightHip.rotation, 1, rx, rz, rvx, rvz, velRHipX);
+
+  const lTargetFlare = THREE.MathUtils.clamp(
+    Math.max(0, -velPelY) * 0.026 +
+      (Math.abs(velLHipX) * 0.012 + state.moveSpeed * 0.016) +
+      Math.hypot(lx, lz) * 0.14,
+    0,
+    0.085,
+  );
+  const rTargetFlare = THREE.MathUtils.clamp(
+    Math.max(0, -velPelY) * 0.026 +
+      (Math.abs(velRHipX) * 0.012 + state.moveSpeed * 0.016) +
+      Math.hypot(rx, rz) * 0.14,
+    0,
+    0.085,
+  );
+  const lFlare = THREE.MathUtils.damp(state.shortsClothLFlare ?? 0, lTargetFlare, 12, d);
+  const rFlare = THREE.MathUtils.damp(state.shortsClothRFlare ?? 0, rTargetFlare, 12, d);
+
+  state.shortsClothLX = lx;
+  state.shortsClothLZ = lz;
+  state.shortsClothLVX = lvx;
+  state.shortsClothLVZ = lvz;
+  state.shortsClothRX = rx;
+  state.shortsClothRZ = rz;
+  state.shortsClothRVX = rvx;
+  state.shortsClothRVZ = rvz;
+  state.shortsClothLFlare = lFlare;
+  state.shortsClothRFlare = rFlare;
+
+  rig.leftShortsClothBone.rotation.set(lx, 0, lz);
+  rig.leftShortsClothBone.scale.set(1 + lFlare, 1, 1 + lFlare * 0.9);
+  rig.rightShortsClothBone.rotation.set(rx, 0, rz);
+  rig.rightShortsClothBone.scale.set(1 + rFlare, 1, 1 + rFlare * 0.9);
 }
 
 export interface BipedalWalkCycle {
@@ -4649,6 +5896,12 @@ export function setBoxerRigLowQuality(
   setSheen(rig.torsoMat, 0.32);
   setSheen(rig.headMat, 0.3);
   setSheen(rig.hairMat, 0.48);
+  if (rig.hairStrandMat) {
+    setSheen(rig.hairStrandMat, 0.54);
+  }
+  if (rig.hairMicroMat) {
+    setSheen(rig.hairMicroMat, 0.58);
+  }
   setSheen(rig.shortsMat, 0.48);
   if (rig.shortsLeftMat !== rig.shortsMat) {
     setSheen(rig.shortsLeftMat, 0.48);
@@ -4661,6 +5914,12 @@ export function setBoxerRigLowQuality(
   setStylizedScale(rig.torsoMat, styleScale);
   setStylizedScale(rig.headMat, styleScale);
   setStylizedScale(rig.hairMat, styleScale);
+  if (rig.hairStrandMat) {
+    setStylizedScale(rig.hairStrandMat, styleScale);
+  }
+  if (rig.hairMicroMat) {
+    setStylizedScale(rig.hairMicroMat, styleScale);
+  }
   setStylizedScale(rig.gloveMat, styleScale);
   setStylizedScale(rig.shortsMat, styleScale);
   if (rig.shortsLeftMat !== rig.shortsMat) {
@@ -4771,11 +6030,13 @@ export function updateBoxerPose(rig: BoxerRig, state: BoxerAnimState, dt: number
     rd.pelvisVelX *= Math.pow(0.08, d);
     rd.pelvisVelZ *= Math.pow(0.08, d);
 
+    let justHitCanvas = false;
     const floorY = isCrumple ? 0.165 : 0.155;
     if (rd.pelvisY <= floorY) {
       rd.pelvisY = floorY;
       if (!rd.floorImpactFired) {
         rd.floorImpactFired = true;
+        justHitCanvas = true;
         // Canvas slam rebound: head bounces off mat, arms splay wide, boots kick upward
         rd.head.velX += isCrumple ? -2.4 : 4.2;
         rd.head.velZ += side * 2.6;
@@ -4994,6 +6255,7 @@ export function updateBoxerPose(rig: BoxerRig, state: BoxerAnimState, dt: number
     rig.rightAnkle.rotation.set(isCrumple ? -0.12 : 0.28, 0, 0);
 
     applyHairSpringToRig(rig, state, d, rd.pelvisVelZ * 0.45, rd.pelvisVelX * 0.45);
+    stepShortsClothPhysics(rig, state, d, rd.pelvisVelZ * 0.4, rd.pelvisVelX * 0.4, true, justHitCanvas);
 
     rig.torsoMesh.scale.set(1, 1, 1);
     rig.neckMesh.position.y = 0.502;
@@ -6540,6 +7802,7 @@ export function updateBoxerPose(rig: BoxerRig, state: BoxerAnimState, dt: number
   }
 
   applyHairSpringToRig(rig, state, d, accelF, accelS);
+  stepShortsClothPhysics(rig, state, d, accelF, accelS, false, false);
 
   rig.root.updateMatrixWorld(true);
   rig.head.getWorldPosition(rig.headWorldPos);

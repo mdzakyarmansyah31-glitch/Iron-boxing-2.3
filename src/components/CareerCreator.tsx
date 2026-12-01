@@ -86,6 +86,7 @@ export const CareerCreator: React.FC<CareerCreatorProps> = ({
       bootColor: pick(BOOT_COLOR_SWATCHES).hex,
       heightScale: Number((0.95 + Math.random() * 0.11).toFixed(2)),
       bulkScale: Number((0.94 + Math.random() * 0.16).toFixed(2)),
+      shoulderScale: Number((0.88 + Math.random() * 0.24).toFixed(2)),
     });
   };
 
@@ -248,8 +249,8 @@ export const CareerCreator: React.FC<CareerCreatorProps> = ({
                 </div>
               </div>
 
-              {/* Height & Bulk Sliders */}
-              <div className="grid grid-cols-2 gap-3 pt-1">
+              {/* Height, Bulk & Shoulder Width Sliders */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                 <div className="bg-black/35 border border-white/10 rounded-lg p-2.5">
                   <div className="flex justify-between text-[11px] mb-1">
                     <span className="text-slate-400 font-semibold">Height</span>
@@ -281,6 +282,23 @@ export const CareerCreator: React.FC<CareerCreatorProps> = ({
                     step={0.01}
                     value={appearance.bulkScale}
                     onChange={(e) => updateAppearance({ bulkScale: Number(e.target.value) })}
+                    className="w-full accent-amber-400 cursor-pointer"
+                  />
+                </div>
+                <div className="bg-black/35 border border-white/10 rounded-lg p-2.5">
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span className="text-slate-400 font-semibold">Shoulders</span>
+                    <span className="font-mono-tabular text-white font-bold">
+                      {Math.round((appearance.shoulderScale ?? 1.0) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.86}
+                    max={1.16}
+                    step={0.01}
+                    value={appearance.shoulderScale ?? 1.0}
+                    onChange={(e) => updateAppearance({ shoulderScale: Number(e.target.value) })}
                     className="w-full accent-amber-400 cursor-pointer"
                   />
                 </div>
@@ -320,10 +338,10 @@ export const CareerCreator: React.FC<CareerCreatorProps> = ({
 
           {tab === 'hair' && (
             <>
-              {/* 21 Hairstyles Grid */}
+              {/* Photo Hairstyles + Bald Grid */}
               <div>
                 <div className="flex items-center justify-between text-[11px] font-semibold text-slate-400 mb-1.5">
-                  <span>Hairstyle (21 Styles)</span>
+                  <span>Hairstyle ({HAIR_STYLE_OPTIONS.length} Styles)</span>
                   <span className="text-amber-300">
                     {HAIR_STYLE_OPTIONS.find((h) => h.id === appearance.hairStyle)?.label}
                   </span>
