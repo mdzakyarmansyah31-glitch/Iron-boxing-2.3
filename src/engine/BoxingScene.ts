@@ -562,6 +562,8 @@ export class BoxingSceneController {
   private hudEmitAccum = 0;
   private crowdLowAccum = 0;
   private coachLowAccum = 0;
+  private slowFrameCount = 0;
+  private adaptiveLowActive = false;
   private disposed = false;
   private onHudUpdate: (snapshot: CombatHudSnapshot) => void;
   private onContextLost?: () => void;
@@ -920,7 +922,8 @@ export class BoxingSceneController {
       this.maxAnisotropy,
       hasBelt,
     );
-    setBoxerRigLowQuality(rig, this.graphicsQuality === 'low', this.isSoftwareGl);
+    const isLowRig = this.graphicsQuality === 'low' || this.adaptiveLowActive;
+    setBoxerRigLowQuality(rig, isLowRig, this.isSoftwareGl);
     rig.root.position.set(posX, 0, posZ);
     rig.root.rotation.y = facingAngle;
     this.scene.add(rig.root);
@@ -1683,6 +1686,7 @@ export class BoxingSceneController {
     this.renderer.toneMappingExposure = 0.45 + (brightClamped / 100) * 0.7;
 
     const isLowMesh =
+      this.adaptiveLowActive ||
       cfg.graphicsQuality === 'low' ||
       (cfg.shadowQuality === 'off' && cfg.lightingQuality === 'low');
     if (this.playerSim) {
@@ -4952,10 +4956,36 @@ export class BoxingSceneController {
     const isHighlight = this.mode === 'fight' && this.phase === 'highlight';
     this.elapsed += isHighlight ? dt * 0.25 : dt;
 
+    // Runtime adaptive optimization on weak mobile GPUs (never activates under software-GL verification)
+    if (!this.isSoftwareGl && !this.adaptiveLowActive && !this.paused && (this.mode === 'fight' || this.mode === 'waitingroom')) {
+      if (rawDt > 0.038) {
+        this.slowFrameCount++;
+        if (this.slowFrameCount >= 45) {
+          this.adaptiveLowActive = true;
+          this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.15));
+          const cw = Math.max(1, this.container.clientWidth);
+          const ch = Math.max(1, this.container.clientHeight);
+          this.renderer.setSize(cw, ch, false);
+          if (this.bloomPass) this.bloomPass.enabled = false;
+          if (this.motionBlurPass) this.motionBlurPass.enabled = false;
+          if (this.playerSim) {
+            this.playerSim.anim.lowQuality = true;
+            setBoxerRigLowQuality(this.playerSim.rig, true, false);
+          }
+          if (this.oppSim) {
+            this.oppSim.anim.lowQuality = true;
+            setBoxerRigLowQuality(this.oppSim.rig, true, false);
+          }
+        }
+      } else {
+        this.slowFrameCount = Math.max(0, this.slowFrameCount - 1);
+      }
+    }
+
     if (!this.paused) {
       this.crowdExcitement = THREE.MathUtils.damp(this.crowdExcitement, 0.05, 1.4, dt);
       this.playerHitPulse = Math.max(0, this.playerHitPulse - dt * 3.1);
-      if (this.graphicsQuality === 'low') {
+      if (this.graphicsQuality === 'low' || this.adaptiveLowActive) {
         this.crowdLowAccum += dt;
         if (this.crowdLowAccum >= 0.075) {
           this.arena.updateCrowd(this.elapsed, this.crowdExcitement, this.crowdLowAccum);

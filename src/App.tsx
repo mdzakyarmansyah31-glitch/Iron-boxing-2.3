@@ -123,10 +123,56 @@ function loadSavedCareer(): CareerState | null {
   }
 }
 
+function getDeviceAdaptiveDefaultSettings(): GameSettings {
+  if (typeof navigator === 'undefined' || typeof window === 'undefined') {
+    return DEFAULT_SETTINGS;
+  }
+  const ua = navigator.userAgent || '';
+  const isTouchDevice =
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+    /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  if (!isTouchDevice) {
+    return DEFAULT_SETTINGS;
+  }
+
+  const cores = typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : 6;
+  const mem =
+    typeof (navigator as Navigator & { deviceMemory?: number }).deviceMemory === 'number'
+      ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory!
+      : 6;
+
+  if (cores <= 4 || mem <= 4) {
+    return {
+      ...DEFAULT_SETTINGS,
+      graphicsQuality: 'low',
+      resolutionScale: 75,
+      shadowQuality: 'off',
+      bloom: 'off',
+      motionBlur: 'off',
+      antiAliasing: false,
+      crowdDensity: 'low',
+      lightingQuality: 'low',
+    };
+  }
+
+  return {
+    ...DEFAULT_SETTINGS,
+    graphicsQuality: 'medium',
+    resolutionScale: 85,
+    shadowQuality: 'low',
+    bloom: 'off',
+    motionBlur: 'off',
+    antiAliasing: true,
+    crowdDensity: 'medium',
+    lightingQuality: 'medium',
+  };
+}
+
 function loadSavedSettings(): GameSettings {
+  const adaptiveDefaults = getDeviceAdaptiveDefaultSettings();
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) return adaptiveDefaults;
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
     return {
       songVolume:
@@ -239,8 +285,35 @@ function loadSavedSettings(): GameSettings {
           : DEFAULT_SETTINGS.simpleControls,
     };
   } catch {
-    return DEFAULT_SETTINGS;
+    return adaptiveDefaults;
   }
+}
+
+function normalizeTournamentSlot(
+  slot: TournamentState['matches'][number]['fighterA'],
+): TournamentState['matches'][number]['fighterA'] {
+  if (!slot) return slot;
+  return {
+    ...slot,
+    profile: slot.profile
+      ? {
+          ...slot.profile,
+          appearance: {
+            ...slot.profile.appearance,
+            hairStyle: normalizeHairStyle(slot.profile.appearance.hairStyle),
+          },
+        }
+      : slot.profile,
+    opponent: slot.opponent
+      ? {
+          ...slot.opponent,
+          appearance: {
+            ...slot.opponent.appearance,
+            hairStyle: normalizeHairStyle(slot.opponent.appearance.hairStyle),
+          },
+        }
+      : slot.opponent,
+  };
 }
 
 function loadSavedTournament(): TournamentState | null {
@@ -251,33 +324,8 @@ function loadSavedTournament(): TournamentState | null {
     if (!parsed || !Array.isArray(parsed.matches) || parsed.matches.length !== 7) return null;
     parsed.matches = parsed.matches.map((m) => ({
       ...m,
-      fighterA: m.fighterA
-        ? {
-            ...m.fighterA,
-            appearance: {
-              ...m.fighterA.appearance,
-              hairStyle: normalizeHairStyle(m.fighterA.appearance.hairStyle),
-            },
-          }
-        : m.fighterA,
-      fighterB: m.fighterB
-        ? {
-            ...m.fighterB,
-            appearance: {
-              ...m.fighterB.appearance,
-              hairStyle: normalizeHairStyle(m.fighterB.appearance.hairStyle),
-            },
-          }
-        : m.fighterB,
-      winner: m.winner
-        ? {
-            ...m.winner,
-            appearance: {
-              ...m.winner.appearance,
-              hairStyle: normalizeHairStyle(m.winner.appearance.hairStyle),
-            },
-          }
-        : m.winner,
+      fighterA: normalizeTournamentSlot(m.fighterA),
+      fighterB: normalizeTournamentSlot(m.fighterB),
     }));
     return parsed;
   } catch {
