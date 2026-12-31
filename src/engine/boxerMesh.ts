@@ -7684,3 +7684,9 @@ export function updateBoxerPose(rig: BoxerRig, state: BoxerAnimState, dt: number
   rig.leftElbow.getWorldPosition(rig.leftGloveWorldPos);
   rig.rightElbow.getWorldPosition(rig.rightGloveWorldPos);
 }
+import {
+  CombatMotionTransition,
+} from './combatMotionTransition';
+import {
+  boxingFootworkController,
+} from './boxingFootworkController(1)';
